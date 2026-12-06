@@ -11,7 +11,7 @@
  *    a full re-parse.
  */
 
-export type TraceProvider = 'claude-code' | 'codex' | 'opencode' | 'pi' | 'generic';
+export type TraceProvider = 'claude-code' | 'codex' | 'opencode' | 'pi' | 'agy' | 'generic';
 
 /** Bump when parser output semantics change in a way consumers must know about. */
 export const PARSER_VERSION = 2;

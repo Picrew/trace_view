@@ -21,6 +21,7 @@ export interface LibraryDirs {
   archivedCodexDir: string;
   opencodeDir: string;
   piDir: string;
+  agyDir: string;
   extraDirs: string[];
 }
 
@@ -32,6 +33,7 @@ export function defaultDirs(): LibraryDirs {
     archivedCodexDir: path.join(home, '.codex', 'archived_sessions'),
     opencodeDir: path.join(home, '.local', 'share', 'opencode', 'storage'),
     piDir: path.join(home, '.pi', 'agent', 'sessions'),
+    agyDir: path.join(home, '.gemini', 'antigravity-cli', 'conversations'),
     extraDirs: [],
   };
 }
@@ -129,11 +131,13 @@ export class Library {
   private async doScan(force: boolean): Promise<void> {
     const files = new Set<string>();
     const opencodeFiles = new Set<string>();
+    const agyFiles = new Set<string>();
     await collectJsonl(this.dirs.claudeDir, files, 2);
     await collectJsonl(this.dirs.codexDir, files, 4);
     await collectJsonl(this.dirs.archivedCodexDir, files, 1);
     await collectJsonl(this.dirs.piDir, files, 3);
     await collectOpencodeSessions(this.dirs.opencodeDir, files, opencodeFiles);
+    await collectAgyConversations(this.dirs.agyDir, files, agyFiles);
     for (const dir of this.dirs.extraDirs) {
       await collectJsonl(dir, files, 4);
     }
@@ -176,7 +180,7 @@ export class Library {
         try {
           const summary = await summarizeTraceFile(
             file,
-            opencodeFiles.has(file) ? 'opencode' : undefined,
+            opencodeFiles.has(file) ? 'opencode' : agyFiles.has(file) ? 'agy' : undefined,
             {
               titleResolver: async (provider, sessionId) =>
                 provider === 'codex' ? this.codexTitles.get(sessionId) : undefined,
@@ -267,6 +271,31 @@ function isLineTraceName(name: string): boolean {
 function dropShadowedZst(files: Set<string>): void {
   for (const file of files) {
     if (isZstdPath(file) && files.has(file.slice(0, -'.zst'.length))) files.delete(file);
+  }
+}
+
+/**
+ * agy (Antigravity CLI) stores one conversation per SQLite DB under
+ * `~/.gemini/antigravity-cli/conversations/<uuid>.db`. Collect them; the
+ * projector decodes steps (SQLite + protobuf) via node:sqlite.
+ */
+async function collectAgyConversations(
+  dir: string,
+  out: Set<string>,
+  agyFiles: Set<string>,
+): Promise<void> {
+  let entries: import('node:fs').Dirent[];
+  try {
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch {
+    return; // missing dir is normal
+  }
+  for (const f of entries) {
+    if (!f.isFile() || !f.name.endsWith('.db')) continue;
+    // Skip SQLite sidecar files (-wal/-shm have dotted names, not .db).
+    const p = path.join(dir, f.name);
+    out.add(p);
+    agyFiles.add(p);
   }
 }
 

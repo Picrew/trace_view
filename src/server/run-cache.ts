@@ -99,7 +99,13 @@ export class RunWatcher {
     // There is no cheap byte increment across a multi-file session.
     // .zst: byteOffset counts decompressed bytes and a compressed file can't be
     // appended to, so the same mtime-only rule applies.
-    if (handle.adapter.id === 'opencode' || isZstdPath(handle.filePath)) {
+    // agy: a conversation is one SQLite DB; steps are appended in place, so a
+    // size/mtime bump → full re-projection (no cheap line increment exists).
+    if (
+      handle.adapter.id === 'opencode' ||
+      handle.adapter.id === 'agy' ||
+      isZstdPath(handle.filePath)
+    ) {
       if (st.mtimeMs !== handle.parsed.run.mtimeMs) {
         await this.reparseAndReset();
       } else {

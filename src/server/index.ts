@@ -51,6 +51,7 @@ export interface ServerOptions {
   codexDir?: string;
   opencodeDir?: string;
   piDir?: string;
+  agyDir?: string;
   extraDirs?: string[];
 }
 
@@ -72,6 +73,7 @@ export function createTraceReviewServer(opts: ServerOptions = {}): Promise<Trace
   }
   if (opts.opencodeDir) dirs.opencodeDir = opts.opencodeDir;
   if (opts.piDir) dirs.piDir = opts.piDir;
+  if (opts.agyDir) dirs.agyDir = opts.agyDir;
   dirs.extraDirs = opts.extraDirs ?? [];
 
   const library = new Library(dirs);

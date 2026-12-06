@@ -66,5 +66,6 @@ export const PROVIDER_LABEL: Record<string, string> = {
   codex: 'Codex',
   opencode: 'OpenCode',
   pi: 'Pi',
+  agy: 'Antigravity',
   generic: 'Generic',
 };

@@ -130,6 +130,7 @@
 .provider-codex { --provider-color: var(--p-codex); }
 .provider-opencode { --provider-color: var(--p-opencode); }
 .provider-pi { --provider-color: var(--p-pi); }
+.provider-agy { --provider-color: var(--p-agy); }
 .provider-generic { --provider-color: var(--p-generic); }
 .chip-count {
   color: var(--subtle);

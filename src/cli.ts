@@ -13,6 +13,7 @@ interface CliArgs {
   codexDir?: string;
   opencodeDir?: string;
   piDir?: string;
+  agyDir?: string;
   extraDirs: string[];
 }
 
@@ -40,6 +41,9 @@ function parseArgs(argv: string[]): CliArgs {
       case '--pi-dir':
         args.piDir = argv[++i];
         break;
+      case '--agy-dir':
+        args.agyDir = argv[++i];
+        break;
       case '--dir':
         args.extraDirs.push(argv[++i]);
         break;
@@ -57,6 +61,8 @@ Options:
   --codex-dir <path>    Codex sessions dir (default: ~/.codex/sessions)
   --opencode-dir <path> OpenCode storage dir (default: ~/.local/share/opencode/storage)
   --pi-dir <path>       pi sessions dir (default: ~/.pi/agent/sessions)
+  --agy-dir <path>      agy (Antigravity CLI) conversations dir
+                        (default: ~/.gemini/antigravity-cli/conversations)
   --dir <path>          Extra directory to scan for traces (repeatable)
   -h, --help            Show this help
 
@@ -108,6 +114,7 @@ async function main(): Promise<void> {
     codexDir: args.codexDir,
     opencodeDir: args.opencodeDir,
     piDir: args.piDir,
+    agyDir: args.agyDir,
     extraDirs: args.extraDirs,
   });
   const url = `http://127.0.0.1:${server.port}`;
@@ -116,6 +123,7 @@ async function main(): Promise<void> {
   console.log(`  codex dir:    ${server.library.getDirs().codexDir}`);
   console.log(`  opencode dir: ${server.library.getDirs().opencodeDir}`);
   console.log(`  pi dir:       ${server.library.getDirs().piDir}`);
+  console.log(`  agy dir:      ${server.library.getDirs().agyDir}`);
   if (server.library.getDirs().extraDirs.length > 0) {
     console.log(`  extra dirs: ${server.library.getDirs().extraDirs.join(', ')}`);
   }

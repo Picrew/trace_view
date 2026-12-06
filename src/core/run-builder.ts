@@ -25,6 +25,7 @@ import {
   zstdContentSize,
 } from './reader.js';
 import { looksLikeOpencodeSession, projectOpencodeSession } from './opencode-projector.js';
+import { looksLikeAgyConversation, projectAgyConversation } from './agy-projector.js';
 import { emptyStats, oneLine, parseTimestampMs, runIdFor } from './util.js';
 
 /** Full parse result plus state kept alive for live tailing. */
@@ -52,9 +53,33 @@ export async function parseTraceFile(
     : await stat(filePath);
   const isOpencode =
     opts.provider === 'opencode' || (opts.provider === undefined && looksLikeOpencodeSession(filePath));
-  const head = isOpencode ? [] : await readHeadLines(filePath, 128 * 1024);
-  const adapter = opts.provider ? getAdapter(opts.provider) : isOpencode ? getAdapter('opencode') : detectAdapter(head);
-  const projection = isOpencode ? await projectOpencodeSession(filePath) : null;
+  const isAgy =
+    opts.provider === 'agy' || (opts.provider === undefined && looksLikeAgyConversation(filePath));
+  const head = isOpencode || isAgy ? [] : await readHeadLines(filePath, 128 * 1024);
+  const adapter = opts.provider
+    ? getAdapter(opts.provider)
+    : isOpencode
+      ? getAdapter('opencode')
+      : isAgy
+        ? getAdapter('agy')
+        : detectAdapter(head);
+  const opencodeProjection = isOpencode ? await projectOpencodeSession(filePath) : null;
+  const agyProjection = isAgy ? await projectAgyConversation(filePath) : null;
+  const projection = opencodeProjection
+    ? {
+        lines: opencodeProjection.lines,
+        text: opencodeProjection.text,
+        totalBytes: opencodeProjection.totalBytes,
+        skippedMessages: opencodeProjection.skippedMessages,
+      }
+    : agyProjection
+      ? {
+          lines: agyProjection.lines,
+          text: agyProjection.text,
+          totalBytes: agyProjection.totalBytes,
+          skippedMessages: agyProjection.skippedSteps,
+        }
+      : null;
   const state = adapter.createState();
   // Budget by content size: a .zst on disk is ~3× smaller than what we parse.
   const contentBytes = isZstdPath(filePath)
@@ -358,6 +383,9 @@ export async function summarizeTraceFile(
   if (provider === 'opencode' || (provider === undefined && looksLikeOpencodeSession(filePath))) {
     return summarizeOpencodeSession(filePath);
   }
+  if (provider === 'agy' || (provider === undefined && looksLikeAgyConversation(filePath))) {
+    return summarizeAgyConversation(filePath);
+  }
   let st;
   try {
     st = await stat(filePath);
@@ -527,6 +555,59 @@ async function summarizeOpencodeSession(filePath: string): Promise<SessionSummar
     filePath,
     fileName: path.basename(filePath),
     fileSizeBytes: projection.totalBytes,
+    mtimeMs: st.mtimeMs,
+    live: Date.now() - st.mtimeMs < LIVE_WINDOW_MS,
+  };
+}
+
+/** agy conversations are single SQLite DBs — summarize from a full projection. */
+async function summarizeAgyConversation(filePath: string): Promise<SessionSummary | null> {
+  let st;
+  try {
+    st = await stat(filePath);
+  } catch {
+    return null;
+  }
+  if (!st.isFile()) return null;
+  let projection;
+  try {
+    projection = await projectAgyConversation(filePath);
+  } catch {
+    return null;
+  }
+  const adapter = getAdapter('agy');
+  const state = adapter.createState();
+  const ctx = defaultParseCtx(0);
+  let title: string | undefined;
+  for (let i = 0; i < projection.lines.length; i++) {
+    let obj: unknown;
+    try {
+      obj = JSON.parse(projection.lines[i]!.text);
+    } catch {
+      continue;
+    }
+    const produced = adapter.parseLine(obj, { offset: 0, length: 0 }, state, ctx);
+    if (!title) {
+      const user = produced.find((e) => e.kind === 'user_message') as
+        | { text?: string } | undefined;
+      if (user?.text?.trim()) title = oneLine(user.text, 120);
+    }
+  }
+  const meta = state.meta;
+  if (meta.startedAt === undefined && meta.endedAt === undefined && meta.models.size === 0) {
+    return null; // empty/unusable conversation
+  }
+  return {
+    id: runIdFor('agy', filePath, meta.sessionId),
+    provider: 'agy',
+    title: meta.title ?? title ?? path.basename(filePath),
+    project: meta.project ?? projectFromPath(filePath),
+    startedAt: meta.startedAt,
+    endedAt: meta.endedAt,
+    models: [...meta.models],
+    filePath,
+    fileName: path.basename(filePath),
+    fileSizeBytes: st.size,
     mtimeMs: st.mtimeMs,
     live: Date.now() - st.mtimeMs < LIVE_WINDOW_MS,
   };
