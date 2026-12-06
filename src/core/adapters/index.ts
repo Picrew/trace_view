@@ -1,18 +1,20 @@
 import type { TraceProvider } from '../schema.js';
 import type { TraceAdapter } from '../adapter.js';
+import { AgyAdapter } from './agy.js';
 import { ClaudeAdapter } from './claude.js';
 import { CodexAdapter } from './codex.js';
 import { GenericAdapter } from './generic.js';
 import { OpencodeAdapter } from './opencode.js';
 import { PiAdapter } from './pi.js';
 
-export { ClaudeAdapter, CodexAdapter, GenericAdapter, OpencodeAdapter, PiAdapter };
+export { AgyAdapter, ClaudeAdapter, CodexAdapter, GenericAdapter, OpencodeAdapter, PiAdapter };
 
 const registry: Partial<Record<TraceProvider, TraceAdapter<any>>> = {
   'claude-code': new ClaudeAdapter(),
   codex: new CodexAdapter(),
   opencode: new OpencodeAdapter(),
   pi: new PiAdapter(),
+  agy: new AgyAdapter(),
   generic: new GenericAdapter(),
 };
 

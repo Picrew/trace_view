@@ -11,7 +11,7 @@
 | | |
 |---|---|
 | **Native App** | macOS 原生应用窗口(AppKit + WKWebView):双击即用,有 Dock 图标和菜单栏;同一 server 期间任意浏览器访问 `127.0.0.1:7860` 亦可,两边共存 |
-| **Providers** | Claude Code(`~/.claude/projects`)、Codex CLI(`~/.codex/sessions` + `archived_sessions`,支持 v0/v1/0.148 三代格式,含压缩的 `.jsonl.zst` 归档)、OpenCode(`~/.local/share/opencode/storage`,session/message/part 三层存储自动聚合)、pi(`~/.pi/agent/sessions`)、通用 `.jsonl`/`.ndjson` 手动导入 |
+| **Providers** | Claude Code(`~/.claude/projects`)、Codex CLI(`~/.codex/sessions` + `archived_sessions`,支持 v0/v1/0.148 三代格式,含压缩的 `.jsonl.zst` 归档)、OpenCode(`~/.local/share/opencode/storage`,session/message/part 三层存储自动聚合)、pi(`~/.pi/agent/sessions`)、agy / Antigravity CLI(`~/.gemini/antigravity-cli/conversations`,SQLite + protobuf 自动解码)、通用 `.jsonl`/`.ndjson` 手动导入 |
 | **Session Library** | 自动扫描本地会话,provider 过滤、搜索、按日期分组、live 会话标记 |
 | **Trajectory** | 虚拟滚动的完整轨迹:user/assistant/reasoning/tool call+result/system/error/compaction/unknown,连续工具调用自动聚合,可展开 |
 | **Request Boundaries** | 每个 model request 一条分隔线(带模型名与耗时)——看清一个 run 到底拆了多少次真实请求 |
@@ -59,6 +59,7 @@ trace-review [--port 7860] [--no-open]
             [--codex-dir <path>]    # 默认 ~/.codex/sessions
             [--opencode-dir <path>] # 默认 ~/.local/share/opencode/storage
             [--pi-dir <path>]       # 默认 ~/.pi/agent/sessions
+            [--agy-dir <path>]      # 默认 ~/.gemini/antigravity-cli/conversations
             [--dir <path>]…         # 额外扫描目录(可重复)
 ```
 
@@ -71,7 +72,7 @@ npm run dev        # vite(5173,代理 /api)+ tsx watch
 测试与检查:
 
 ```bash
-npm test           # 44 个测试(parsers / run-builder / API / UI 渲染 / live tail)
+npm test           # 74 个测试(parsers / run-builder / API / UI 渲染 / live tail)
 npm run typecheck  # server + web 双 tsconfig
 npx tsx scripts/e2e-check.ts  # 真实浏览器 e2e(需 Chrome)
 node scripts/bench-parse.ts    # 用本机最大的真实 trace 跑解析基准
@@ -81,10 +82,11 @@ npm run package:mac            # 打包 .app + .dmg(Swift 壳 + Node SEA 单文�
 ## 架构
 
 ```
-~/.claude/projects  ~/.codex/sessions  opencode/storage  ~/.pi/agent  手动导入
+~/.claude/projects  ~/.codex/sessions  opencode/storage  ~/.pi/agent
+        antigravity-cli/conversations  手动导入
         └─────────────────┴────────┬────────┴──────────────┴──────────┘
                                    ▼
-   Claude / Codex / OpenCode / pi / Generic Adapter       src/core/adapters/
+   Claude / Codex / OpenCode / pi / agy / Generic Adapter  src/core/adapters/
                                    ▼
              Unified Trace Schema (12 event kinds)        src/core/schema.ts
                        ▼
@@ -107,6 +109,7 @@ npm run package:mac            # 打包 .app + .dmg(Swift 壳 + Node SEA 单文�
 ```
 src/core/           统一 schema + adapters + run-builder(纯函数,可单测)
 src/core/opencode-projector.ts  OpenCode 三层存储 → 虚拟 JSONL 投影
+src/core/agy-projector.ts       agy 会话 SQLite+protobuf → 虚拟 JSONL 投影
 src/server/         http server / 扫描器 / RunCache / SSE watcher
 src/cli.ts          CLI 入口
 src/shell/          macOS 原生窗口壳(AppKit + WKWebView,swiftc 编译)

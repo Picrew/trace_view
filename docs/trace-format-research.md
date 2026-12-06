@@ -278,7 +278,37 @@ part/msg_<id>/prt_<id>.json           每个消息部件一个文件(消息体�
 
 **Request boundary**:每条 assistant 消息一个(requestIndex 递增),usage 按 message 累加。live tail 与 Claude/Codex 相同(append-only NDJSON,通用增量路径直接可用)。
 
-## 8. 结论:关键技术决策
+## 8. agy (Antigravity CLI) 会话存储(v0.0.18,实测 1.5.18 / 9 DBs / 375-step 会话)
+
+`~/.gemini/antigravity-cli/conversations/<cascadeId>.db` — **一个会话一个 SQLite 库**,blob 全是 protobuf(`exa.cortex_pb`):
+
+- `steps(idx, step_type, status, has_subtrajectory, metadata, error_details, step_payload, …)` — 每步一行,按 idx 排序即时间序
+- `gen_metadata(idx, data)` — 每次模型调用一行;`.1.19` = model id(`gemini-4-neon`)、`.1.21` = 显示名(`Gemini 4 Neon (XHigh)`)、`.1.4` = usage(**注意嵌在 `.1` wrapper 里**)
+- `trajectory_metadata_blob(id='main', data)` — 会话头:`.1/.7` cwd file URL、`.2` created、`.3` trajectoryId、`.6` cascadeId、`.18` project 名(常为 `default-cli-project`,此时用 cwd 目录名)
+
+**step_payload 顶层字段**(逆向):
+
+| 字段 | 含义 |
+|---|---|
+| `1` | step_type 枚举:**14=user prompt / 15=model generation / 132=tool result / 101=injected reminder / 23=session summary** |
+| `4` | status:3=done / 6=cancelled / 7=error |
+| `5` | step header(见下) |
+| `19` | user payload:`{2: text, 9: attachments(mime, path)}` |
+| `20` | assistant payload:`{1/8: final text(两者恒等,8 为全文)、3: thinking 预览、7: tool calls{1: call_id, 2: tool 名, 3: args JSON 字符串}、12: finish 枚举}` |
+| `30` | summary payload:`{5: 压缩摘要文本}` |
+| `114` | reminder payload:`{1: text, 3: reminder key}` |
+| `140` | tool result payload:`{1: kv 元数据(含 toolSummary/CommandLine)、2: 输出{1: 输出文本, 3: {10: {3: {1: cmd, 2: cwd, 3: exit code, 4: stdout}}}, 7: 全文输出文件 URL}}` |
+| `31` | 错误文本(status=7/6 时) |
+
+**step header(`5` 内)**:`.1` created{1:秒,2:纳秒}、`.6/.7/.8` gen 完成/结束时间、`.9` usage{2: input, 3: output, 5: reasoning}(只在 generation 步上)、`.20` lineage{1: trajectoryId, 2: step idx, **3: generation ordinal**, 4: cascadeId}、`.4` tool call 信息{1: call_id, 3: args}(只在 result 步上)。
+
+**Request boundary**:generation ordinal(`5.20.3`,gen0 省略)每换值开新 request;turn 的 usage/模型在 generation 步上,model 显示名按 ordinal 查 `gen_metadata`。**工具时长**:call 在 generation 步(created),result 步带真实 created → 配对即得真实时长(与 pi 相同的优势)。
+
+**投影**:SQLite 经 `node:sqlite`(Node ≥ 22.5,SEA 基座自带;缺库时该 provider 静默不出现)读出,protobuf 手工解码(`agy-projector.ts` 内置 ~80 行 wire-format reader),折叠成虚拟 JSONL(`agy_session` / `agy_step` 行),`loc` 指向虚拟流。live tail 与 OpenCode 同规则:mtime/size 变化 → 全量重投影 + reset。
+
+**token 语义注意**:usage 的 `.5` reasoning token 量级可到 total 的 15×(thinking 全算 reasoning),input/output 与其他 provider 对齐;agy 无 cached token 概念(字段不存在)。
+
+## 9. 结论:关键技术决策
 
 - **权威数据源**:Claude 用 user/assistant/system 行;Codex 用 response_item + turn_context + token_count,忽略 event_msg 的重复流(仅取 FileChange/WebSearch 补充)。
 - **Request boundary**:Claude 推导(parent 链),Codex 直读(turn_id)。

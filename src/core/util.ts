@@ -4,10 +4,20 @@ import type { StructuredPatch, ToolCategory, ToolResultKind } from './schema.js'
 /** Classify a provider tool name into a UI track/filter category. */
 export function classifyTool(toolName: string): { category: ToolCategory; mcpServer?: string } {
   const n = toolName;
-  if (n === 'Bash' || n === 'bash' || n === 'shell' || n === 'exec' || n === 'terminal' || n === 'PowerShell') {
+  if (
+    n === 'Bash' ||
+    n === 'bash' ||
+    n === 'shell' ||
+    n === 'exec' ||
+    n === 'terminal' ||
+    n === 'PowerShell' ||
+    n === 'run_command' // agy (Antigravity)
+  ) {
     return { category: 'bash' };
   }
-  if (n === 'Read' || n === 'read' || n === 'view' || n === 'open' || n === 'cat') return { category: 'read' };
+  if (n === 'Read' || n === 'read' || n === 'view' || n === 'open' || n === 'cat' || n === 'read_file') {
+    return { category: 'read' };
+  }
   if (n === 'Edit' || n === 'edit' || n === 'edit_file' || n === 'apply_patch' || n === 'str_replace_editor') {
     return { category: 'edit' };
   }
@@ -15,9 +25,18 @@ export function classifyTool(toolName: string): { category: ToolCategory; mcpSer
   if (n === 'Grep' || n === 'grep' || n === 'search') return { category: 'grep' };
   if (n === 'Glob' || n === 'glob' || n === 'list_files' || n === 'ls') return { category: 'glob' };
   if (n === 'Task' || n === 'task' || n === 'Agent' || n === 'spawn' || n === 'agent') return { category: 'task' };
-  if (n === 'WebSearch' || n === 'websearch' || n === 'WebFetch' || n === 'webfetch' || n === 'web_search' || n === 'fetch') {
+  if (
+    n === 'WebSearch' ||
+    n === 'websearch' ||
+    n === 'WebFetch' ||
+    n === 'webfetch' ||
+    n === 'web_search' ||
+    n === 'fetch' ||
+    n === 'search_web' // agy
+  ) {
     return { category: 'web' };
   }
+  if (n === 'manage_task' || n === 'update_steps' || n === 'schedule') return { category: 'task' }; // agy
   if (n.startsWith('mcp__')) {
     const parts = n.split('__'); // mcp__<server>__<tool>
     return { category: 'mcp', mcpServer: parts[1] ?? n.slice(5) };

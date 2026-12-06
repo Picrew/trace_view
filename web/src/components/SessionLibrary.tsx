@@ -3,12 +3,13 @@ import type { SessionSummary } from '../types.js';
 import { PROVIDER_LABEL, dateGroup, fmtBytes, fmtDuration, fmtTokens, relativeTime } from '../format.js';
 import { IconPlus, IconRefresh, IconSearch } from './Icons.js';
 
-const PROVIDER_ORDER: string[] = ['claude-code', 'codex', 'opencode', 'pi', 'generic'];
+const PROVIDER_ORDER: string[] = ['claude-code', 'codex', 'opencode', 'pi', 'agy', 'generic'];
 const PROVIDER_ABBR: Record<string, string> = {
   'claude-code': 'CC',
   codex: 'CX',
   opencode: 'OC',
   pi: 'PI',
+  agy: 'AG',
   generic: 'GX',
 };
 
