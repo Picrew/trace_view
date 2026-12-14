@@ -1,5 +1,5 @@
 import http from 'node:http';
-import { exec } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { readFile, stat } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
@@ -9,11 +9,12 @@ import type { Server } from 'node:http';
 import { Library, defaultDirs } from './scanner.js';
 import { RunCache, RunWatcher } from './run-cache.js';
 import { parseTraceFile, readEventRaw } from '../core/run-builder.js';
+import { statAgyDb } from '../core/agy-projector.js';
 import type { SessionSummary } from '../core/schema.js';
 import {
   eventBySeq,
   readBody,
-  searchEvents,
+  searchRun,
   sendError,
   sendJson,
   stripForTransport,
@@ -54,6 +55,8 @@ export interface ServerOptions {
   agyDir?: string;
   agyDirs?: string[];
   extraDirs?: string[];
+  /** Custom launcher for `/api/open` (defaults to execFile with OS opener; injectable for tests). */
+  openUrl?: (url: string) => void;
 }
 
 export interface TraceReviewServer {
@@ -85,11 +88,12 @@ export function createTraceReviewServer(opts: ServerOptions = {}): Promise<Trace
 
   const library = new Library(dirs);
   const cache = new RunCache(6);
-  // Actual bound port — only known after listen(); read by /api/open.
+  // Actual bound port — only known after listen(); read by /api/open and CSRF checks.
   const portRef = { value: 0 };
+  const openUrl = opts.openUrl ?? launchInBrowser;
 
   const server = http.createServer((req, res) => {
-    handleRequest(req, res, { library, cache, portRef }).catch((err) => {
+    handleRequest(req, res, { library, cache, portRef, openUrl }).catch((err) => {
       if (!res.headersSent) {
         sendError(res, 500, (err as Error).message || 'Internal error');
       } else {
@@ -139,6 +143,76 @@ interface Ctx {
   library: Library;
   cache: RunCache;
   portRef: { value: number };
+  openUrl: (url: string) => void;
+}
+
+function launchInBrowser(url: string): void {
+  const platform = process.platform;
+  const [bin, args] =
+    platform === 'darwin'
+      ? ['/usr/bin/open', [url]]
+      : platform === 'win32'
+        ? ['cmd.exe', ['/c', 'start', '', url]]
+        : ['xdg-open', [url]];
+  execFile(bin, args, () => {
+    /* best-effort */
+  });
+}
+
+function isAllowedLocalOrigin(raw: string, port: number): boolean {
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== 'http:') return false;
+    if (u.hostname !== '127.0.0.1' && u.hostname !== 'localhost') return false;
+    // Allow our own bound port and the local Vite dev proxy port (5173).
+    return u.port === String(port) || u.port === '5173';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Guard state-mutating POST endpoints against cross-site requests and DNS
+ * rebinding: require local Host, reject cross-site Fetch Metadata, and require
+ * either a matching local Origin/Referer or the non-simple X-Trace-Review header.
+ */
+function checkLocalMutation(req: http.IncomingMessage, port: number): string | null {
+  const host = String(req.headers.host ?? '');
+  const allowedHosts = new Set([
+    `127.0.0.1:${port}`,
+    `localhost:${port}`,
+    '127.0.0.1:5173',
+    'localhost:5173',
+  ]);
+  if (!allowedHosts.has(host)) {
+    return 'Refused: untrusted Host header';
+  }
+  const secFetchSite = req.headers['sec-fetch-site'];
+  if (
+    typeof secFetchSite === 'string' &&
+    secFetchSite !== 'same-origin' &&
+    secFetchSite !== 'none'
+  ) {
+    return 'Refused: cross-site request blocked';
+  }
+  const origin = req.headers.origin;
+  if (typeof origin === 'string') {
+    if (!isAllowedLocalOrigin(origin, port)) {
+      return 'Refused: untrusted Origin header';
+    }
+    return null;
+  }
+  const referer = req.headers.referer;
+  if (typeof referer === 'string') {
+    if (!isAllowedLocalOrigin(referer, port)) {
+      return 'Refused: untrusted Referer header';
+    }
+    return null;
+  }
+  if (req.headers['x-trace-review'] === '1') {
+    return null;
+  }
+  return 'Refused: missing Origin or X-Trace-Review header';
 }
 
 async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse, ctx: Ctx): Promise<void> {
@@ -153,7 +227,8 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
 
   if (pathname === '/api/library' && method === 'GET') {
     const refresh = url.query.refresh === '1';
-    const scanning = ctx.library.ensureFresh(30_000, refresh);
+    const rebuild = url.query.rebuild === '1';
+    const scanning = ctx.library.ensureFresh(30_000, refresh, rebuild);
     if (scanning) await scanning;
     const sessions = ctx.library.all();
     return sendJson(res, 200, {
@@ -164,6 +239,8 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
   }
 
   if (pathname === '/api/import' && method === 'POST') {
+    const denied = checkLocalMutation(req, ctx.portRef.value);
+    if (denied) return sendError(res, 403, denied);
     const body = JSON.parse(await readBody(req)) as { path?: string };
     const inputPath = body.path;
     if (!inputPath || typeof inputPath !== 'string') return sendError(res, 400, 'Missing "path"');
@@ -172,6 +249,8 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
   }
 
   if (pathname === '/api/quit' && method === 'POST') {
+    const denied = checkLocalMutation(req, ctx.portRef.value);
+    if (denied) return sendError(res, 403, denied);
     // Local-only tool: the web UI's power button (browser tabs; the native
     // app hides it and quits via the menu) calls this to stop the server.
     sendJson(res, 200, { ok: true, bye: true });
@@ -180,9 +259,11 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
   }
 
   if (pathname === '/api/open' && method === 'POST') {
+    const denied = checkLocalMutation(req, ctx.portRef.value);
+    if (denied) return sendError(res, 403, denied);
     // Open one of THIS server's URLs in the default browser. Used by the
-    // native app shell's "Open in Browser" button. Strictly validated —
-    // `open` with an arbitrary string would be a remote-launch vector.
+    // native app shell's "Open in Browser" button. Strictly validated and
+    // passed directly to execFile (never interpolated into a shell command).
     const body = JSON.parse(await readBody(req)) as { url?: string };
     let target: URL;
     try {
@@ -195,9 +276,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
       return sendError(res, 400, 'Refused: only this server\'s own URL can be opened');
     }
     sendJson(res, 200, { ok: true });
-    exec(`open "${target.href.replace(/"/g, '')}"`, () => {
-      /* best-effort */
-    });
+    ctx.openUrl(target.href);
     return;
   }
 
@@ -230,7 +309,8 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     if (sub === 'search') {
       const q = String(url.query.q ?? '');
       const limit = Math.min(500, Number(url.query.limit ?? 200) || 200);
-      return sendJson(res, 200, { query: q, matches: searchEvents(handle.parsed.events, q, limit) });
+      const result = await searchRun(handle, q, limit);
+      return sendJson(res, 200, { query: q, matches: result.matches, truncated: result.truncated });
     }
     if (sub === 'stream') {
       res.writeHead(200, {
@@ -270,31 +350,54 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
 }
 
 async function loadRun(ctx: Ctx, runId: string) {
+  if (ctx.library.lastScan === 0 && !ctx.library.get(runId)) {
+    await ctx.library.waitInitialScan();
+  }
   const cached = ctx.cache.get(runId);
   const summary: SessionSummary | undefined = ctx.library.get(runId);
-  if (
-    cached &&
-    summary &&
-    (cached.handle.filePath !== summary.filePath ||
-      (cached.handle.parsed.run.provider === 'agy' &&
-        (cached.handle.parsed.run.mtimeMs !== summary.mtimeMs ||
-          cached.handle.parsed.run.fileSizeBytes !== summary.fileSizeBytes)))
-  ) {
-    // Same run, new file (Codex compressed `x.jsonl` → `x.jsonl.zst`) or updated
-    // Antigravity SQLite/WAL DB: re-parse so detail view matches library.
-    cached.watcher?.stop();
-    cached.watcher = null;
-  } else if (cached) {
-    if (summary && cached.handle.parsed.run.provider === 'agy' && summary.title) {
-      cached.handle.parsed.run.title = summary.title;
+
+  if (cached) {
+    const targetPath = summary?.filePath ?? cached.handle.filePath;
+    const provider = summary?.provider ?? cached.handle.parsed.run.provider;
+    let diskSt: { size: number; mtimeMs: number } | null = null;
+    try {
+      diskSt = provider === 'agy' ? await statAgyDb(targetPath) : await stat(targetPath);
+    } catch {
+      diskSt = null;
     }
-    return cached;
+    const pathChanged = cached.handle.filePath !== targetPath;
+    const diskChanged =
+      diskSt !== null &&
+      (diskSt.size !== cached.handle.diskStamp.size ||
+        diskSt.mtimeMs !== cached.handle.diskStamp.mtimeMs);
+
+    if (!pathChanged && diskChanged && cached.watcher && cached.watcher.subscriberCount > 0) {
+      // Active SSE subscribers exist: sync via watcher so streams stay connected.
+      await cached.watcher.syncNow();
+      if (summary && (provider === 'codex' || provider === 'agy') && summary.title !== cached.handle.parsed.run.fileName) {
+        cached.handle.state.meta.title = summary.title;
+        cached.handle.parsed.run.title = summary.title;
+      }
+      return cached;
+    }
+    if (pathChanged || diskChanged) {
+      cached.watcher?.stop();
+      cached.watcher = null;
+    } else {
+      if (summary && (provider === 'codex' || provider === 'agy') && summary.title !== cached.handle.parsed.run.fileName) {
+        cached.handle.state.meta.title = summary.title;
+        cached.handle.parsed.run.title = summary.title;
+      }
+      return cached;
+    }
   }
+
   if (!summary) return null;
   const handle = await parseTraceFile(summary.filePath, { provider: summary.provider });
-  // Codex rollouts carry no title — match the detail view to the list by
-  // applying the same session-index title the scan used.
+  // Codex rollouts carry no title — apply the official session-index title onto
+  // state.meta.title too so subsequent live-tail rebuilds preserve it.
   if (handle.parsed.run.provider === 'codex' && summary.title !== handle.parsed.run.fileName) {
+    handle.state.meta.title = summary.title;
     handle.parsed.run.title = summary.title;
   }
   return ctx.cache.put(handle);

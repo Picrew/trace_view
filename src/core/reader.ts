@@ -111,6 +111,8 @@ export interface RawLine {
   /** Byte length excluding the trailing newline. */
   length: number;
   text: string;
+  /** False when the line ended at EOF without a trailing newline (0x0A). */
+  terminated?: boolean;
 }
 
 /**
@@ -138,6 +140,7 @@ export async function* readJsonlLines(
         offset: bufferStart + scanned,
         length: idx - scanned,
         text: buffer.subarray(scanned, idx).toString('utf8'),
+        terminated: true,
       };
       scanned = idx + 1;
     }
@@ -145,7 +148,12 @@ export async function* readJsonlLines(
   if (scanned < buffer.length) {
     const rest = buffer.subarray(scanned);
     if (opts.requireCompleteLastLine !== true) {
-      yield { offset: bufferStart + scanned, length: rest.length, text: rest.toString('utf8') };
+      yield {
+        offset: bufferStart + scanned,
+        length: rest.length,
+        text: rest.toString('utf8'),
+        terminated: false,
+      };
     }
   }
 }

@@ -411,7 +411,11 @@ function BoundaryRow({ e, onSelect }: { e: Extract<TraceEvent, { kind: 'turn_bou
         <span className="boundary-meta">
           {e.model ? ` · ${e.model}` : ''}
           {params.length > 0 ? ` · ${params.join(' · ')}` : ''}
-          {e.usage !== undefined ? ` · ↑${fmtTokens(e.usage.inputTokens)} ↓${fmtTokens(e.usage.outputTokens)}` : ''}
+          {e.usage !== undefined
+            ? ` · ↑${fmtTokens(e.usage.inputTokens)}${
+                e.usage.cachedInputTokens ? ` (${fmtTokens(e.usage.cachedInputTokens)} cached)` : ''
+              } ↓${fmtTokens(e.usage.outputTokens)}`
+            : ''}
           {e.durationMs !== undefined ? ` · ${fmtDuration(e.durationMs)}` : ''}
         </span>
       </span>
@@ -639,7 +643,25 @@ function ToolRow({
               {result?.exitCode !== undefined && <MetaChip label="exit" value={String(result.exitCode)} />}
               {result?.filePath && <MetaChip label="file" value={shortPath(result.filePath)} />}
               {call?.mcpServer && <MetaChip label="mcp" value={call.mcpServer} />}
-              <span className="tool-hint">click row title to inspect raw JSON →</span>
+              <span className="tool-inspect-actions">
+                {call && (
+                  <button
+                    className={`tool-inspect-btn ${selectedEventId === call.id ? 'active' : ''}`}
+                    onClick={() => onSelect(call.id)}
+                  >
+                    Inspect call
+                  </button>
+                )}
+                {result && (
+                  <button
+                    className={`tool-inspect-btn ${selectedEventId === result.id ? 'active' : ''}`}
+                    onClick={() => onSelect(result.id)}
+                    title={result.truncated ? 'Output preview is truncated — open full raw JSON' : 'Inspect tool result raw JSON'}
+                  >
+                    {result.truncated ? 'Inspect full result →' : 'Inspect result'}
+                  </button>
+                )}
+              </span>
             </div>
           </div>
         )}

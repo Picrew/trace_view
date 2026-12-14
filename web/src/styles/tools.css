@@ -167,8 +167,24 @@
 .meta-label {
   margin-right: 2px;
 }
-.tool-hint {
+.tool-inspect-actions {
   margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.tool-inspect-btn {
+  height: 20px;
+  padding: 0 7px;
+  border-radius: var(--r-xs);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--muted);
   font-size: var(--fs-xs);
-  color: var(--ghost);
+}
+.tool-inspect-btn:hover,
+.tool-inspect-btn.active {
+  color: var(--text);
+  border-color: var(--border-strong);
+  background: var(--raised-2);
 }

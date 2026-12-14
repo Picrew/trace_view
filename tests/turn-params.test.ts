@@ -68,7 +68,7 @@ describe('Codex turn_context params', () => {
     expect(b[0].sandboxPolicy).toBeUndefined();
   });
 
-  it('folds token_count.last_token_usage into the boundary', async () => {
+  it('folds token_count usage into the boundary without double-counting cached input', async () => {
     const file = tmpFixture('turn-tokens.jsonl', [
       { timestamp: '2026-11-17T10:00:00.000Z', type: 'session_meta', payload: { id: 's1' } },
       {
@@ -83,14 +83,14 @@ describe('Codex turn_context params', () => {
           type: 'token_count',
           info: {
             last_token_usage: { input_tokens: 26730, cached_input_tokens: 13056, output_tokens: 246 },
-            total_token_usage: { input_tokens: 26730, cached_input_tokens: 13056, output_tokens: 246, total_tokens: 40032 },
+            total_token_usage: { input_tokens: 26730, cached_input_tokens: 13056, output_tokens: 246, total_tokens: 26976 },
           },
         },
       },
     ]);
     const { parsed } = await parseTraceFile(file);
     const b = boundaries(parsed.events);
-    expect(b[0].usage).toEqual({ inputTokens: 39786, outputTokens: 246 });
+    expect(b[0].usage).toEqual({ inputTokens: 26730, outputTokens: 246, cachedInputTokens: 13056 });
   });
 });
 

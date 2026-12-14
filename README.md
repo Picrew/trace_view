@@ -17,14 +17,14 @@
 | **Request Boundaries** | 每个 model request 一条分隔线(带模型名与耗时)——看清一个 run 到底拆了多少次真实请求 |
 | **Synthetic 识别** | `(continuing)`、compact-summary、isMeta、injected 等 harness 合成消息全部标出,方便研究 harness 行为 |
 | **Timeline** | Canvas 多 track 时间线(Model / Bash / Read / Edit / MCP…),zoom / pan / hover tooltip / 点击跳转事件 |
-| **Search** | 服务端全文搜索:消息、工具参数、命令、输出、路径、request id |
+| **Search** | 服务端全文搜索:消息、完整工具参数、命令、完整原始输出(含截断长输出)、路径、request id |
 | **Filters** | 14 个过滤 chip(User / Assistant / Reasoning / Tools / Bash / Read / Edit / MCP / Errors / Synthetic / …) |
 | **Inspector** | 点击任意事件:元数据表、工具参数/结果、按需加载的原始 JSON(可折叠树 + copy) |
 | **Files Changed** | 文件变更列表(±行数),点击跳回产生修改的 trace event |
 | **Live Tail** | 正在运行的会话实时追加(fs.watch + SSE),truncate/rotate 自动全量重载 |
 | **Token/Stats** | duration、requests、events、tools、commands、errors、synthetic、tokens(in/out/cache-read/cache-write/reasoning) |
 
-**隐私**:完全本地运行(仅绑定 `127.0.0.1`),无 telemetry、无上传、无外部请求。trace 内容(源码、密钥、prompt)一律视为不可信输入:Markdown 渲染采用 escape-first 策略,链接仅允许 http(s),JSON 树通过 React 节点渲染,全站唯一一处 `dangerouslySetInnerHTML` 的输入已先行全量转义。
+**隐私**:完全本地运行(仅绑定 `127.0.0.1`),无 telemetry、无上传、无外部请求;本地变更接口校验本机 `Host` 与同源请求头,打开浏览器使用 `execFile` 独立传参。trace 内容(源码、密钥、prompt)一律视为不可信输入:Markdown 渲染采用 escape-first 策略,链接仅允许 http(s),JSON 树通过 React 节点渲染,全站唯一一处 `dangerouslySetInnerHTML` 的输入已先行全量转义。
 
 ## 快速开始
 
@@ -72,7 +72,7 @@ npm run dev        # vite(5173,代理 /api)+ tsx watch
 测试与检查:
 
 ```bash
-npm test           # 78 个测试(parsers / run-builder / API / UI 渲染 / live tail)
+npm test           # 87 个测试(parsers / run-builder / API / UI 渲染 / live tail / 稳定性回归)
 npm run typecheck  # server + web 双 tsconfig
 npx tsx scripts/e2e-check.ts  # 真实浏览器 e2e(需 Chrome)
 node scripts/bench-parse.ts    # 用本机最大的真实 trace 跑解析基准

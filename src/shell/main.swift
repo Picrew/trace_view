@@ -439,6 +439,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: Menu actions
 
     @objc private func openInBrowser(_ sender: Any?) {
+        if let current = webView?.url,
+           let host = current.host,
+           (host == "127.0.0.1" || host == "localhost"),
+           current.port == kBaseURL.port {
+            NSWorkspace.shared.open(current)
+            return
+        }
         NSWorkspace.shared.open(kBaseURL)
     }
 

@@ -90,15 +90,24 @@ async function main(): Promise<void> {
       failed = !check('User filter hides tools', toolRows === 0 && userRows > 0, `${userRows} user rows, ${toolRows} tool rows`) || failed;
     }
 
-    // Search
+    // Search — popover auto-collapses once hits land; verify match count first,
+    // then press ArrowDown to re-open the popover list.
     await page.evaluate(`(() => {
       const chip = [...document.querySelectorAll('.filter-chip')].find((c) => c.textContent === 'All');
       if (chip) chip.click();
     })()`);
+    const hashSet = await page.evaluate(() => window.location.hash.startsWith('#run='));
+    failed = !check('URL hash tracks active session', hashSet) || failed;
+    await page.click('.search-box input');
     await page.type('.search-box input', 'read');
-    await new Promise((r) => setTimeout(r, 900));
+    await page.waitForSelector('.search-nav-count', { timeout: 5000 }).catch(() => undefined);
+    const navCount = await page.$eval('.search-nav-count', (el) => el.textContent ?? '').catch(() => '');
+    const navOk = /^\d+\/\d+\+?$/.test(navCount.trim());
+    failed = !check('search reports match count', navOk, navCount || 'missing') || failed;
+    await page.keyboard.press('ArrowDown');
+    await page.waitForSelector('.search-result', { timeout: 3000 }).catch(() => undefined);
     const results = await page.$$eval('.search-result', (e) => e.length);
-    failed = !check('search returns results', results > 0, `${results} matches`) || failed;
+    failed = !check('search popover opens on ArrowDown', results > 0, `${results} items`) || failed;
 
     // Screenshot
     await page.screenshot({ path: '/tmp/tr-e2e-final.png' });

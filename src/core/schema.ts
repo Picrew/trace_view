@@ -14,7 +14,7 @@
 export type TraceProvider = 'claude-code' | 'codex' | 'opencode' | 'pi' | 'agy' | 'generic';
 
 /** Bump when parser output semantics change in a way consumers must know about. */
-export const PARSER_VERSION = 3;
+export const PARSER_VERSION = 4;
 
 export type ToolCategory =
   | 'bash'
@@ -232,6 +232,8 @@ export interface TurnBoundaryEvent extends BaseEvent {
 export interface TurnUsage {
   inputTokens: number;
   outputTokens: number;
+  /** Prompt-cache hits already included in inputTokens (when reported separately). */
+  cachedInputTokens?: number;
 }
 
 export interface UnknownEvent extends BaseEvent {

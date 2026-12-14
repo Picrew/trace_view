@@ -26,6 +26,7 @@ export interface SearchMatch {
   toolName?: string;
   timestamp?: string;
   snippet: string;
+  matchedInRaw?: boolean;
 }
 
 async function json<T>(url: string, init?: RequestInit): Promise<T> {
@@ -52,20 +53,24 @@ export const api = {
       `/api/runs/${encodeURIComponent(runId)}/raw/${encodeURIComponent(eventId)}`,
     ),
   search: (runId: string, q: string, limit = 200) =>
-    json<{ query: string; matches: SearchMatch[] }>(
+    json<{ query: string; matches: SearchMatch[]; truncated?: boolean }>(
       `/api/runs/${encodeURIComponent(runId)}/search?q=${encodeURIComponent(q)}&limit=${limit}`,
     ),
   importPath: (path: string) =>
     json<{ imported: number; sessions: SessionSummary[] }>('/api/import', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'X-Trace-Review': '1' },
       body: JSON.stringify({ path }),
     }),
-  quit: () => json<{ ok: boolean }>('/api/quit', { method: 'POST' }),
+  quit: () =>
+    json<{ ok: boolean }>('/api/quit', {
+      method: 'POST',
+      headers: { 'X-Trace-Review': '1' },
+    }),
   openInBrowser: (url: string) =>
     json<{ ok: boolean }>('/api/open', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'X-Trace-Review': '1' },
       body: JSON.stringify({ url }),
     }),
 };
@@ -73,7 +78,13 @@ export const api = {
 export function openStream(
   runId: string,
   cursor: number,
-  onBatch: (msg: { events: TraceEvent[]; run: TraceRun; spans: TimelineSpan[]; fileChanges: FileChangeSummary[] }) => void,
+  onBatch: (msg: {
+    events: TraceEvent[];
+    updatedEvents?: TraceEvent[];
+    run: TraceRun;
+    spans: TimelineSpan[];
+    fileChanges: FileChangeSummary[];
+  }) => void,
   onReset: () => void,
 ): () => void {
   if (typeof EventSource === 'undefined') {

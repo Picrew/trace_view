@@ -29,11 +29,13 @@ export function App(): JSX.Element {
   const [filters, setFilters] = useState<FilterState>({ active: new Set() });
   const [search, setSearch] = useState('');
   const [matches, setMatches] = useState<SearchMatch[]>([]);
+  const [searchTruncated, setSearchTruncated] = useState(false);
   const [matchIndex, setMatchIndex] = useState(-1);
   const [searching, setSearching] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [filesOpen, setFilesOpen] = useState(false);
   const loadRunRef = useRef(0);
+  const hashRunRef = useRef<string | null>(null);
 
   // --- library ---
   const loadLibrary = useCallback(async (refresh = false) => {
@@ -55,6 +57,16 @@ export function App(): JSX.Element {
   const loadRun = useCallback(async (runId: string) => {
     const token = ++loadRunRef.current;
     setSelectedId(runId);
+    // Keep URL hash synced so reloads and "Open in Browser" restore this run.
+    hashRunRef.current = runId;
+    const nextHash = `#run=${encodeURIComponent(runId)}`;
+    if (typeof window !== 'undefined' && window.location.hash !== nextHash) {
+      try {
+        window.history.replaceState(null, '', nextHash);
+      } catch {
+        /* ignore restricted history environments */
+      }
+    }
     setLoading(true);
     setLoadError(null);
     setRun(null);
@@ -67,6 +79,7 @@ export function App(): JSX.Element {
     setFilters({ active: new Set() });
     setSearch('');
     setMatches([]);
+    setSearchTruncated(false);
     setMatchIndex(-1);
     try {
       const detail = await api.run(runId);
@@ -86,8 +99,26 @@ export function App(): JSX.Element {
     }
   }, []);
 
+  // Background refresh used by SSE `reset` (OpenCode / Antigravity re-projection
+  // or JSONL truncation): swaps run/events in place without clearing active
+  // filters, search query, inspector state, or flashing the loading screen.
+  const refreshRunInPlace = useCallback(async (runId: string) => {
+    const token = loadRunRef.current;
+    try {
+      const detail = await api.run(runId);
+      if (token !== loadRunRef.current || !detail.run) return;
+      const ev = await api.events(runId);
+      if (token !== loadRunRef.current) return;
+      setRun(detail.run);
+      setSpans(detail.spans ?? []);
+      setFileChanges(detail.fileChanges ?? []);
+      setEvents(Array.isArray(ev.events) ? ev.events : []);
+    } catch {
+      /* keep current view on transient refresh failure */
+    }
+  }, []);
+
   // Deep-link support: #run=<id> opens that run directly (bookmarks, tests).
-  const hashRunRef = useRef<string | null>(null);
   useEffect(() => {
     const applyHash = () => {
       const m = /#run=([^&]+)/.exec(window.location.hash);
@@ -111,19 +142,38 @@ export function App(): JSX.Element {
     if (!run || !run.live || !selectedId) return;
     const cursor = events.length > 0 ? events[events.length - 1].seq : -1;
     let pending: TraceEvent[] = [];
+    let pendingUpdates = new Map<number, TraceEvent>();
     let latest: { run: TraceRun; spans: TimelineSpan[]; fileChanges: FileChangeSummary[] } | null = null;
     let timer: ReturnType<typeof setTimeout> | null = null;
     const flush = () => {
       timer = null;
       const fresh = pending;
+      const updates = pendingUpdates;
       const meta = latest;
       pending = [];
+      pendingUpdates = new Map();
       latest = null;
-      if (fresh.length > 0) {
+      if (fresh.length > 0 || updates.size > 0) {
         setEvents((prev) => {
-          const lastSeq = prev.length > 0 ? prev[prev.length - 1].seq : -1;
-          const add = fresh.filter((e) => e.seq > lastSeq);
-          return add.length > 0 ? [...prev, ...add] : prev;
+          let next = prev;
+          if (updates.size > 0) {
+            let changed = false;
+            next = prev.map((e) => {
+              const repl = updates.get(e.seq);
+              if (repl) {
+                changed = true;
+                return repl;
+              }
+              return e;
+            });
+            if (!changed) next = prev;
+          }
+          if (fresh.length > 0) {
+            const lastSeq = next.length > 0 ? next[next.length - 1].seq : -1;
+            const add = fresh.filter((e) => e.seq > lastSeq);
+            if (add.length > 0) next = [...next, ...add];
+          }
+          return next;
         });
       }
       if (meta) {
@@ -136,13 +186,16 @@ export function App(): JSX.Element {
       selectedId,
       cursor,
       (msg) => {
-        pending = [...pending, ...msg.events];
+        if (msg.events.length > 0) pending = [...pending, ...msg.events];
+        if (msg.updatedEvents) {
+          for (const u of msg.updatedEvents) pendingUpdates.set(u.seq, u);
+        }
         latest = { run: msg.run, spans: msg.spans, fileChanges: msg.fileChanges };
         if (!timer) timer = setTimeout(flush, 300);
       },
       () => {
         if (timer) clearTimeout(timer);
-        void loadRun(selectedId);
+        void refreshRunInPlace(selectedId);
       },
     );
     return () => {
@@ -152,25 +205,27 @@ export function App(): JSX.Element {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedId, run?.live]);
 
-  // --- search (debounced, server-side) ---
+  // --- search (debounced, server-side, race-safe) ---
   useEffect(() => {
-    if (!selectedId || !search.trim()) {
+    const q = search.trim();
+    if (!selectedId || !q) {
       setMatches([]);
+      setSearchTruncated(false);
       setMatchIndex(-1);
       setSearching(false);
       return;
     }
+    let cancelled = false;
     setSearching(true);
     const t = setTimeout(() => {
       api
-        .search(selectedId, search.trim())
+        .search(selectedId, q)
         .then((r) => {
+          if (cancelled) return;
           setMatches(r.matches);
+          setSearchTruncated(Boolean(r.truncated));
           // Land on the first match so the user immediately sees WHERE the
           // hit is (trajectory row mark + timeline outline), not just a list.
-          // The jump also scrolls the trajectory so the row is on screen —
-          // matches outside the virtualized viewport would otherwise be
-          // invisible no matter how we mark them.
           if (r.matches.length > 0) {
             setMatchIndex(0);
             setSelectedEventId(r.matches[0].eventId);
@@ -180,45 +235,23 @@ export function App(): JSX.Element {
           }
         })
         .catch(() => {
+          if (cancelled) return;
           setMatches([]);
+          setSearchTruncated(false);
           setMatchIndex(-1);
         })
-        .finally(() => setSearching(false));
+        .finally(() => {
+          if (!cancelled) setSearching(false);
+        });
     }, 250);
-    return () => clearTimeout(t);
+    return () => {
+      cancelled = true;
+      clearTimeout(t);
+    };
   }, [search, selectedId]);
 
   const matchEventIds = useMemo(() => new Set(matches.map((m) => m.eventId)), [matches]);
   const activeMatch = matchIndex >= 0 && matchIndex < matches.length ? matches[matchIndex] : null;
-
-  // Stepping to a match scrolls the trajectory to its row; unlike a click it
-  // must NOT force the inspector open — the user is scanning hits, not
-  // inspecting one.
-  const jumpToMatch = useCallback((eventId: string) => {
-    setSelectedEventId(eventId);
-    setAutoScrollSeq((n) => n + 1);
-  }, []);
-
-  const stepMatch = useCallback(
-    (delta: number) => {
-      if (matches.length === 0) return;
-      setMatchIndex((i) => {
-        const next = (i + delta + matches.length) % matches.length;
-        jumpToMatch(matches[next].eventId);
-        return next;
-      });
-    },
-    [matches, jumpToMatch],
-  );
-
-  const selectMatch = useCallback(
-    (index: number) => {
-      if (index < 0 || index >= matches.length) return;
-      setMatchIndex(index);
-      jumpToMatch(matches[index].eventId);
-    },
-    [matches, jumpToMatch],
-  );
 
   // --- filtering ---
   const filteredEvents = useMemo(() => {
@@ -233,7 +266,6 @@ export function App(): JSX.Element {
           if (e.kind === 'tool_call' && (e.toolCategory === 'edit' || e.toolCategory === 'write') && active.has('edit')) return true;
           if (e.kind === 'tool_call' && (e.toolCategory === 'grep' || e.toolCategory === 'glob') && active.has('grep')) return true;
           if (e.kind === 'tool_result' && e.isError && active.has('errors')) return true;
-          // category-matched call implies its result passes via call side; keep orphan results for errors only
           return false;
         case 'user_message':
           return active.has('user');
@@ -260,10 +292,7 @@ export function App(): JSX.Element {
     });
   }, [events, filters]);
 
-  // Keep tool_result rows resolvable for calls that pass the filter: build
-  // results map from the unfiltered events inside Trajectory's buildRows —
-  // but filtered-out results would be missing. Simplest correct behavior:
-  // when a tool category filter is active, also include matching results.
+  // Keep tool_result rows resolvable for calls that pass the filter.
   const patchedEvents = useMemo(() => {
     if (filters.active.size === 0) return filteredEvents;
     const active = filters.active;
@@ -278,6 +307,51 @@ export function App(): JSX.Element {
     );
     return [...filteredEvents, ...extra].sort((a, b) => a.seq - b.seq);
   }, [filteredEvents, events, filters]);
+
+  const visibleEventIds = useMemo(() => new Set(patchedEvents.map((e) => e.id)), [patchedEvents]);
+  const hiddenMatchCount = useMemo(() => {
+    if (filters.active.size === 0 || matches.length === 0) return 0;
+    let n = 0;
+    for (const m of matches) {
+      if (!visibleEventIds.has(m.eventId)) n++;
+    }
+    return n;
+  }, [filters.active.size, matches, visibleEventIds]);
+
+  // Stepping to a match scrolls the trajectory to its row; if active filters
+  // hide that event, clear the filters so the jump lands on a visible row.
+  const jumpToMatch = useCallback(
+    (m: SearchMatch, openRawIfTruncated = false) => {
+      if (filters.active.size > 0 && !visibleEventIds.has(m.eventId)) {
+        setFilters({ active: new Set() });
+      }
+      setSelectedEventId(m.eventId);
+      if (openRawIfTruncated && m.matchedInRaw) setInspectorOpen(true);
+      setAutoScrollSeq((n) => n + 1);
+    },
+    [filters.active.size, visibleEventIds],
+  );
+
+  const stepMatch = useCallback(
+    (delta: number) => {
+      if (matches.length === 0) return;
+      setMatchIndex((i) => {
+        const next = (i + delta + matches.length) % matches.length;
+        jumpToMatch(matches[next]);
+        return next;
+      });
+    },
+    [matches, jumpToMatch],
+  );
+
+  const selectMatch = useCallback(
+    (index: number) => {
+      if (index < 0 || index >= matches.length) return;
+      setMatchIndex(index);
+      jumpToMatch(matches[index], true);
+    },
+    [matches, jumpToMatch],
+  );
 
   const selectedEvent = useMemo(() => events.find((e) => e.id === selectedEventId) ?? null, [events, selectedEventId]);
 
@@ -388,6 +462,8 @@ export function App(): JSX.Element {
               onStepMatch={stepMatch}
               onSelectMatch={selectMatch}
               searching={searching}
+              searchTruncated={searchTruncated}
+              hiddenMatchCount={hiddenMatchCount}
               total={events.length}
               shown={patchedEvents.length}
             />

@@ -3,7 +3,7 @@
  * trace-review — local-first Agent Trace Review.
  * Starts a local server (127.0.0.1) and opens the web UI.
  */
-import { exec } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { createTraceReviewServer } from './server/index.js';
 
 interface CliArgs {
@@ -79,9 +79,13 @@ Everything runs locally on 127.0.0.1 — no telemetry, no uploads.`);
 
 function openBrowser(url: string): void {
   const platform = process.platform;
-  const cmd =
-    platform === 'darwin' ? `open "${url}"` : platform === 'win32' ? `start "" "${url}"` : `xdg-open "${url}"`;
-  exec(cmd, () => {
+  const [bin, args] =
+    platform === 'darwin'
+      ? ['/usr/bin/open', [url]]
+      : platform === 'win32'
+        ? ['cmd.exe', ['/c', 'start', '', url]]
+        : ['xdg-open', [url]];
+  execFile(bin, args, () => {
     /* opening the browser is best-effort */
   });
 }
