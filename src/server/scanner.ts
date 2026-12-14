@@ -6,6 +6,7 @@ import { PARSER_VERSION } from '../core/schema.js';
 import { summarizeTraceFile } from '../core/run-builder.js';
 import { isZstdPath, ZSTD_SUPPORTED } from '../core/reader.js';
 import { readAgyAnnotationTitle, statAgyDb } from '../core/agy-projector.js';
+import { looksLikeOpencodeSession } from '../core/opencode-projector.js';
 import { CodexTitleIndex } from './codex-index.js';
 
 /** Persisted per-file summary cache to keep library scans cheap. */
@@ -54,6 +55,8 @@ export class Library {
   private cache = new Map<string, { size: number; mtimeMs: number; summary: SessionSummary }>();
   private summaries = new Map<string, SessionSummary>(); // runId → summary
   private byPath = new Map<string, SessionSummary>();
+  /** Files manually imported during this server run; preserved across library rescans. */
+  private importedFiles = new Map<string, TraceProvider | undefined>();
   private cachePath: string;
   private lastScanMs = 0;
   private scanning: Promise<void> | null = null;
@@ -133,11 +136,21 @@ export class Library {
   }
 
   /** Returns immediately when a scan is already running (dedupes concurrent callers). */
-  ensureFresh(maxAgeMs: number, force = false): Promise<void> | null {
-    if (force || Date.now() - this.lastScanMs > maxAgeMs) {
-      return this.scan(force);
+  ensureFresh(maxAgeMs: number, rescanNow = false, rebuildCache = false): Promise<void> | null {
+    if (rescanNow || rebuildCache || Date.now() - this.lastScanMs > maxAgeMs) {
+      return this.scan(rebuildCache);
     }
     return null;
+  }
+
+  /** Wait until at least one library scan has completed (avoids cold-start 404s on deep links). */
+  async waitInitialScan(): Promise<void> {
+    if (this.lastScanMs > 0) return;
+    if (this.scanning) {
+      await this.scanning;
+      return;
+    }
+    await this.scan(false);
   }
 
   private async doScan(force: boolean): Promise<void> {
@@ -156,10 +169,17 @@ export class Library {
     for (const dir of this.dirs.extraDirs) {
       await collectJsonl(dir, files, 4);
     }
+    // Preserve manually imported files across refreshes (drop only if removed from disk).
+    for (const [file, prov] of this.importedFiles) {
+      files.add(file);
+      if (prov === 'agy') agyFiles.add(file);
+      else if (prov === 'opencode') opencodeFiles.add(file);
+    }
     dropShadowedZst(files);
 
-    // Codex titles come from session_index.jsonl, not the rollout files — when
-    // the index changed, cached rollout summaries hold stale titles.
+    // Codex titles come from session_index.jsonl, not the rollout files — refresh
+    // the index from disk first so renames invalidate stale titles even on cached scans.
+    await this.codexTitles.ensureLoaded();
     const idxStats = this.codexTitles.stats();
     const codexIndexChanged = this.lastCodexIndexStats
       ? idxStats.mtimeMs !== this.lastCodexIndexStats.mtimeMs || idxStats.size !== this.lastCodexIndexStats.size
@@ -177,29 +197,45 @@ export class Library {
         try {
           st = agyFiles.has(file) ? await statAgyDb(file) : await stat(file);
         } catch {
+          this.importedFiles.delete(file);
           continue;
         }
-        if (!st) continue;
+        if (!st) {
+          this.importedFiles.delete(file);
+          continue;
+        }
         const cached = this.cache.get(file);
         if (
           !force &&
           cached &&
           cached.size === st.size &&
-          cached.mtimeMs === st.mtimeMs &&
-          !(codexIndexChanged && cached.summary.provider === 'codex')
+          cached.mtimeMs === st.mtimeMs
         ) {
-          // Refresh the `live` flag, and pick up Antigravity renames from
-          // sibling annotations/<id>.pbtxt without re-projecting the whole DB
-          // when only last_user_view_time changed.
-          cached.summary.live = Date.now() - st.mtimeMs < 5 * 60 * 1000;
-          if (cached.summary.provider === 'agy') {
-            const annTitle = await readAgyAnnotationTitle(file);
-            if (annTitle && cached.summary.title !== annTitle) {
-              cached.summary.title = annTitle;
+          if (codexIndexChanged && cached.summary.provider === 'codex') {
+            const parts = cached.summary.id.split(':');
+            const sid = parts.length === 3 ? parts[1] : undefined;
+            const official = sid ? await this.codexTitles.get(sid) : undefined;
+            if (official) {
+              cached.summary.title = official;
+              cached.summary.live = Date.now() - st.mtimeMs < 5 * 60 * 1000;
+              summaries.push(cached.summary);
+              continue;
             }
+            // Title may have been removed from the index → fall through and re-summarize.
+          } else {
+            // Refresh the `live` flag, and pick up Antigravity renames from
+            // sibling annotations/<id>.pbtxt without re-projecting the whole DB
+            // when only last_user_view_time changed.
+            cached.summary.live = Date.now() - st.mtimeMs < 5 * 60 * 1000;
+            if (cached.summary.provider === 'agy') {
+              const annTitle = await readAgyAnnotationTitle(file);
+              if (annTitle && cached.summary.title !== annTitle) {
+                cached.summary.title = annTitle;
+              }
+            }
+            summaries.push(cached.summary);
+            continue;
           }
-          summaries.push(cached.summary);
-          continue;
         }
         try {
           const summary = await summarizeTraceFile(
@@ -237,6 +273,7 @@ export class Library {
   async importPath(inputPath: string): Promise<SessionSummary[]> {
     const files = new Set<string>();
     const agyFiles = new Set<string>();
+    const opencodeFiles = new Set<string>();
     const st = await stat(inputPath);
     if (st.isDirectory()) {
       await collectJsonl(inputPath, files, 5);
@@ -244,6 +281,7 @@ export class Library {
       dropShadowedZst(files);
     } else if (isLineTraceName(path.basename(inputPath)) || inputPath.endsWith('.json')) {
       files.add(inputPath);
+      if (looksLikeOpencodeSession(inputPath)) opencodeFiles.add(inputPath);
     } else if (inputPath.endsWith('.db')) {
       files.add(inputPath);
       agyFiles.add(inputPath);
@@ -255,11 +293,21 @@ export class Library {
     if (files.size === 0) throw new Error('No trace files found in that path');
     const out: SessionSummary[] = [];
     for (const file of files) {
-      const summary = await summarizeTraceFile(file, agyFiles.has(file) ? 'agy' : undefined);
-      if (summary) {
+      const explicitProvider = agyFiles.has(file)
+        ? 'agy'
+        : opencodeFiles.has(file)
+          ? 'opencode'
+          : undefined;
+      const fileStat = explicitProvider === 'agy' ? await statAgyDb(file) : await stat(file).catch(() => null);
+      const summary = await summarizeTraceFile(file, explicitProvider, {
+        titleResolver: async (provider, sessionId) =>
+          provider === 'codex' ? this.codexTitles.get(sessionId) : undefined,
+      });
+      if (summary && fileStat) {
+        this.importedFiles.set(file, explicitProvider ?? (summary.provider === 'agy' || summary.provider === 'opencode' ? summary.provider : undefined));
         this.summaries.set(summary.id, summary);
         this.byPath.set(file, summary);
-        this.cache.set(file, { size: summary.fileSizeBytes, mtimeMs: summary.mtimeMs, summary });
+        this.cache.set(file, { size: fileStat.size, mtimeMs: fileStat.mtimeMs, summary });
         out.push(summary);
       }
     }

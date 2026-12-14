@@ -234,27 +234,42 @@ export function Timeline({
   }, [ordered, tracks, size, v, domain, xOf, totalH, pxPerMs, hover, matchEventIds, activeMatchId]);
 
   const findSpanAt = useCallback(
-    (clientX: number): TimelineSpan | null => {
+    (clientX: number, clientY: number): TimelineSpan | null => {
       const rect = canvasRef.current?.getBoundingClientRect();
       if (!rect) return null;
       const x = clientX - rect.left;
-      if (x < LABEL_W) return null;
-      const ms = v.start + (x - LABEL_W) / pxPerMs;
-      // Prefer the smallest span under the cursor.
+      const y = clientY - rect.top;
+      if (x < LABEL_W || y < AXIS_H) return null;
+      const laneStep = TRACK_H + TRACK_GAP;
+      const trackIdx = Math.floor((y - AXIS_H) / laneStep);
+      if (trackIdx < 0 || trackIdx >= tracks.length) return null;
+      if (y - (AXIS_H + trackIdx * laneStep) > TRACK_H) return null;
+      const targetTrack = tracks[trackIdx];
+
+      // Hit-test only spans on the hovered track in pixel space (honoring
+      // MIN_SPAN_PX so tiny spans remain clickable without matching adjacent tracks).
       let best: TimelineSpan | null = null;
-      let bestDur = Infinity;
+      let bestScore = Infinity;
       for (const s of spans) {
-        if (ms >= s.startMs && ms <= s.endMs) {
-          const dur = s.endMs - s.startMs;
-          if (dur < bestDur) {
-            bestDur = dur;
+        if (s.track !== targetTrack) continue;
+        const x1 = Math.max(LABEL_W, xOf(s.startMs));
+        const rawEnd = xOf(s.endMs);
+        const x2 = Math.min(size.w, Math.max(x1 + MIN_SPAN_PX, rawEnd));
+        if (x2 <= LABEL_W || x1 >= size.w) continue;
+        const pad = x2 - x1 <= 4 ? 1.5 : 0;
+        if (x >= x1 - pad && x <= x2 + pad) {
+          // Prefer error spans (painted on top), then shorter durations.
+          const dur = Math.max(0, s.endMs - s.startMs);
+          const score = (s.isError ? 0 : 1e15) + dur;
+          if (score < bestScore) {
+            bestScore = score;
             best = s;
           }
         }
       }
       return best;
     },
-    [spans, v, pxPerMs],
+    [spans, tracks, xOf, size.w],
   );
 
   const onCanvasMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
@@ -274,7 +289,7 @@ export function Timeline({
       setView({ start, span: dragRef.current.view.span });
       return;
     }
-    const span = findSpanAt(e.clientX);
+    const span = findSpanAt(e.clientX, e.clientY);
     e.currentTarget.style.cursor = span ? 'pointer' : 'default';
     if (span) {
       setHover({ x, y: e.clientY - rect.top, span });
@@ -332,7 +347,7 @@ export function Timeline({
             dragRef.current = null;
             e.currentTarget.style.cursor = 'default';
             if (wasDrag) return;
-            const span = findSpanAt(e.clientX);
+            const span = findSpanAt(e.clientX, e.clientY);
             if (span) onSelect(span.eventId);
           }}
           onWheel={onWheel}

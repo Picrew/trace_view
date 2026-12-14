@@ -409,7 +409,7 @@ export class ClaudeAdapter implements TraceAdapter<ClaudeState> {
 
       case 'pr-link': {
         // PR(s) created/opened during this session — surfaced in the run header.
-        if (typeof o.prUrl === 'string' && o.prUrl) {
+        if (typeof o.prUrl === 'string' && isSafeHttpUrl(o.prUrl)) {
           const label = typeof o.prNumber === 'number' ? `PR #${o.prNumber}` : 'PR';
           if (!state.meta.prLinks.some((l) => l.url === o.prUrl)) {
             state.meta.prLinks.push({ label, url: o.prUrl });
@@ -723,6 +723,15 @@ function addUsage(target: ReturnType<typeof emptyUsage>, usage: Record<string, a
 
 function num(v: unknown): number {
   return typeof v === 'number' && Number.isFinite(v) ? v : 0;
+}
+
+function isSafeHttpUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
 }
 
 function maybeTruncateInput(input: unknown, ctx: ParseCtx): unknown {

@@ -148,6 +148,26 @@
 .search-results-more {
   color: var(--faint);
 }
+.search-hidden-btn {
+  padding: 0 4px;
+  height: 15px;
+  border-radius: 3px;
+  font-size: 10px;
+  color: var(--tool);
+  background: var(--tool-tint);
+  white-space: nowrap;
+}
+.search-hidden-btn:hover {
+  filter: brightness(1.12);
+}
+.search-results-show {
+  margin-left: 6px;
+  font-size: var(--fs-xs);
+  color: var(--tool);
+}
+.search-results-show:hover {
+  text-decoration: underline;
+}
 
 /* Search results popover */
 .search-results {

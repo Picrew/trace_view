@@ -4,6 +4,20 @@ All notable changes to Trace Review. 每个版本的完整发布说明见 [`docs
 
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/);`0.0.x` 阶段属于早期开发,接口与存储格式可能变动。
 
+## [0.0.20] — 2026-12-14
+
+### Security
+- **本地 API 安全加固**：`/api/open` 与 CLI 打开浏览器由 `exec` 改为 `execFile` 独立传参；`POST /api/import`、`POST /api/open`、`POST /api/quit` 增加本机 `Host`、`Sec-Fetch-Site` 与同源 / `X-Trace-Review` 校验；`pr-link` 增加 `http:` / `https:` 协议白名单校验。
+
+### Fixed
+- **Live Tail 重连失效与缓存过期**：`RunWatcher` 在最后一位订阅者离开时仅暂停监听，重连时自动恢复监听、轮询并同步增量；`GET /api/runs/:id` 与 `raw` 统一校验所有 Provider 的磁盘大小与修改时间，`reparseAndReset` 原子替换完整 `ParseHandle`（含 `virtualRaw`）；SSE `reset` 改为前端原位刷新，不清空筛选、搜索词与 Inspector。
+- **增量解析与手动导入持久化**：正在写入的未闭合半行 JSON 不再误记为 `unknown` 损坏行；手动导入的外部 `.jsonl` / `.db` / OpenCode 目录在刷新库后持续保留；`?refresh=1` 仅增量更新变动文件。
+- **Codex Token 重复计入与 Timeline 耗时偏大**：Codex 轮次统计不再把 `cached_input_tokens` 重复加进 `input_tokens`，改按 `total_token_usage` 轮次差值计算并单独展示缓存命中量；Timeline 模型区间不再把用户空闲等待时间算入上一次请求。
+- **长输出全文搜索不完整**：移除工具参数 2,000 字符搜索上限，对被预览截断的事件自动穿透读取原始文件（含 `.zst` 与虚拟投影）并标记 `matchedInRaw`，同时补充隐藏命中提示与上限 `+` 标记。
+- **标题同步、ID 一致性与界面交互**：修复 `CodexTitleIndex` 并发读取与重命名同步；统一 `pi` 和旧版 Codex v0 的摘要与全量 `sessionId`；修复 Timeline 跨轨道点击命中偏移；同步 URL `#run=` 深链（含 macOS 壳 `Open in Browser` 与冷启动等待）；工具行增加独立 `Inspect call` / `Inspect result` 入口。
+
+[详情 →](docs/releases/v0.0.20.md)
+
 ## [0.0.19] — 2026-12-14
 
 ### Added

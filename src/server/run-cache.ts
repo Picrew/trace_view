@@ -24,6 +24,7 @@ export class RunWatcher {
   private pollTimer: NodeJS.Timeout | null = null;
   private debounceTimer: NodeJS.Timeout | null = null;
   private heartbeat: NodeJS.Timeout | null = null;
+  private reading: Promise<void> | null = null;
   private stopped = false;
 
   constructor(private handle: ParseHandle) {}
@@ -33,21 +34,44 @@ export class RunWatcher {
   }
 
   addClient(res: ServerResponse): void {
+    // Allow safe restart if this watcher previously went idle when the last
+    // subscriber disconnected.
+    const wasStopped = this.stopped;
+    if (wasStopped) this.stopped = false;
+
     const client: Client = { res };
     this.clients.add(client);
     res.on('close', () => {
       this.clients.delete(client);
-      if (this.clients.size === 0) this.stop();
+      if (this.clients.size === 0) this.pauseIdle();
     });
     res.on('error', () => {
       this.clients.delete(client);
+      if (this.clients.size === 0) this.pauseIdle();
     });
-    if (!this.watcher && !this.stopped) this.start();
+    if (!this.watcher && !this.pollTimer && !this.stopped) this.start();
     if (!this.heartbeat) {
       this.heartbeat = setInterval(() => {
         this.broadcastComment(': ping');
       }, 15_000);
       this.heartbeat.unref?.();
+    }
+    // Check immediately on reconnect in case lines arrived while idle.
+    if (wasStopped) this.scheduleRead();
+  }
+
+  /** Force an immediate serialized sync against disk (used by HTTP loads on live runs). */
+  async syncNow(): Promise<void> {
+    if (this.reading) {
+      await this.reading;
+      return;
+    }
+    const p = this.readIncrement(true);
+    this.reading = p;
+    try {
+      await p;
+    } finally {
+      if (this.reading === p) this.reading = null;
     }
   }
 
@@ -81,8 +105,10 @@ export class RunWatcher {
       }
     }
     // Poll as a safety net too — fs.watch can miss changes on network volumes.
-    this.pollTimer = setInterval(() => this.scheduleRead(), 2_000);
-    this.pollTimer.unref?.();
+    if (!this.pollTimer) {
+      this.pollTimer = setInterval(() => this.scheduleRead(), 1_000);
+      this.pollTimer.unref?.();
+    }
   }
 
   private fallbackToPolling(): void {
@@ -94,13 +120,24 @@ export class RunWatcher {
     if (this.debounceTimer) return;
     this.debounceTimer = setTimeout(() => {
       this.debounceTimer = null;
-      void this.readIncrement();
-    }, 250);
+      void this.runRead();
+    }, 150);
     this.debounceTimer.unref?.();
   }
 
-  private async readIncrement(): Promise<void> {
-    if (this.stopped || this.clients.size === 0) return;
+  private async runRead(): Promise<void> {
+    if (this.reading) return;
+    const p = this.readIncrement(false);
+    this.reading = p;
+    try {
+      await p;
+    } finally {
+      if (this.reading === p) this.reading = null;
+    }
+  }
+
+  private async readIncrement(allowNoClients: boolean): Promise<void> {
+    if (this.stopped || (!allowNoClients && this.clients.size === 0)) return;
     const { handle } = this;
     let st: { size: number; mtimeMs: number } | null;
     try {
@@ -114,10 +151,9 @@ export class RunWatcher {
     if (!st) return;
 
     // OpenCode: watched file is the session metadata; messages live in other
-    // files. Any rewrite (mtime bump) → full re-projection + client reset.
-    // There is no cheap byte increment across a multi-file session.
+    // files. Any rewrite (mtime/size bump) → full re-projection + client reset.
     // .zst: byteOffset counts decompressed bytes and a compressed file can't be
-    // appended to, so the same mtime-only rule applies.
+    // appended to, so the same rule applies.
     // agy: a conversation is one SQLite DB (+ optional -wal); steps are
     // written in place, so any size/mtime change → full re-projection.
     if (
@@ -125,10 +161,7 @@ export class RunWatcher {
       handle.adapter.id === 'agy' ||
       isZstdPath(handle.filePath)
     ) {
-      if (
-        st.mtimeMs !== handle.parsed.run.mtimeMs ||
-        (handle.adapter.id === 'agy' && st.size !== handle.parsed.run.fileSizeBytes)
-      ) {
+      if (st.mtimeMs !== handle.diskStamp.mtimeMs || st.size !== handle.diskStamp.size) {
         await this.reparseAndReset();
       } else {
         this.touchStat(st);
@@ -142,6 +175,11 @@ export class RunWatcher {
       return;
     }
     if (st.size === handle.byteOffset) {
+      // Same-size in-place rewrite: mtime changed even though byte count stayed equal.
+      if (st.mtimeMs !== handle.diskStamp.mtimeMs) {
+        await this.reparseAndReset();
+        return;
+      }
       this.touchStat(st);
       return;
     }
@@ -151,27 +189,52 @@ export class RunWatcher {
       const length = st.size - handle.byteOffset;
       const buf = Buffer.alloc(length);
       const { bytesRead } = await fh.read(buf, 0, length, handle.byteOffset);
-      const text = buf.subarray(0, bytesRead).toString('utf8');
-      const lastNewline = text.lastIndexOf('\n');
-      if (lastNewline === -1) return; // still a partial line
-      const complete = text.slice(0, lastNewline + 1);
-      const consumed = Buffer.byteLength(complete);
+      const chunk = buf.subarray(0, bytesRead);
+      // Byte-level 0x0A scan is UTF-8 safe even if a multi-byte sequence is
+      // split across writes; never consume an unterminated trailing line.
+      const lastNl = chunk.lastIndexOf(0x0a);
+      if (lastNl === -1) return; // still a partial line
+      const complete = chunk.subarray(0, lastNl + 1);
       const chunkStart = handle.byteOffset;
-      handle.byteOffset += consumed;
+      handle.byteOffset += complete.length;
+
+      // Snapshot existing turn_boundary usages before parsing so metadata-only
+      // lines (e.g. Codex token_count) that mutate existing boundaries are
+      // surfaced to SSE clients too.
+      const boundarySnapshots = new Map<number, string>();
+      for (const ev of handle.parsed.events) {
+        if (ev.kind === 'turn_boundary') {
+          boundarySnapshots.set(ev.seq, JSON.stringify(ev.usage ?? null));
+        }
+      }
 
       const newEvents: TraceEvent[] = [];
-      let lineStart = 0; // byte offset of the current line within the chunk
-      for (const line of complete.split('\n')) {
-        const lineBytes = Buffer.byteLength(line);
-        const loc = { offset: chunkStart + lineStart, length: lineBytes };
-        lineStart += lineBytes + 1;
+      let parsedLines = 0;
+      let lineStart = 0;
+      let nlIdx: number;
+      while ((nlIdx = complete.indexOf(0x0a, lineStart)) !== -1) {
+        const lineBuf = complete.subarray(lineStart, nlIdx);
+        const loc = { offset: chunkStart + lineStart, length: lineBuf.length };
+        lineStart = nlIdx + 1;
+        const line = lineBuf.toString('utf8');
         if (!line.trim()) continue;
+        parsedLines++;
         let obj: unknown;
         try {
           obj = JSON.parse(line);
         } catch {
           handle.state.meta.badLines += 1;
-          continue; // skip broken tail line
+          newEvents.push({
+            id: `e${handle.state.seq}`,
+            seq: handle.state.seq++,
+            kind: 'unknown',
+            agentId: 'main',
+            timestampMs: undefined,
+            source: { provider: handle.adapter.id, rawType: 'broken-line' },
+            loc,
+            note: line.slice(0, 200),
+          });
+          continue;
         }
         try {
           newEvents.push(...handle.adapter.parseLine(obj, loc, handle.state, handle.ctx));
@@ -179,19 +242,37 @@ export class RunWatcher {
           handle.state.meta.warnings.push(`parse error during tail: ${(err as Error).message}`);
         }
       }
-      if (newEvents.length === 0) {
+
+      if (parsedLines === 0) {
         this.touchStat(st);
         return;
       }
-      handle.parsed.events.push(...newEvents);
+
+      const updatedEvents: TraceEvent[] = [];
+      for (const ev of handle.parsed.events) {
+        if (ev.kind === 'turn_boundary') {
+          const prevSnap = boundarySnapshots.get(ev.seq);
+          if (prevSnap !== undefined && prevSnap !== JSON.stringify(ev.usage ?? null)) {
+            updatedEvents.push(ev);
+          }
+        }
+      }
+
+      if (newEvents.length > 0) handle.parsed.events.push(...newEvents);
       this.rebuild(st);
-      this.broadcast({ type: 'batch', events: newEvents.map(stripForTransport), ...this.payload() });
+      this.broadcast({
+        type: 'batch',
+        events: newEvents.map(stripForTransport),
+        ...(updatedEvents.length > 0 ? { updatedEvents: updatedEvents.map(stripForTransport) } : {}),
+        ...this.payload(),
+      });
     } finally {
       await fh.close();
     }
   }
 
   private touchStat(st: { size: number; mtimeMs: number }): void {
+    this.handle.diskStamp = { size: st.size, mtimeMs: st.mtimeMs };
     this.handle.parsed.run.fileSizeBytes = st.size;
     this.handle.parsed.run.mtimeMs = st.mtimeMs;
     this.handle.parsed.run.live = Date.now() - st.mtimeMs < 5 * 60 * 1000;
@@ -199,12 +280,11 @@ export class RunWatcher {
 
   private rebuild(st: { size: number; mtimeMs: number }): void {
     const { handle } = this;
-    const path = handle.parsed.run.filePath;
-    const fileName = handle.parsed.run.fileName;
+    handle.diskStamp = { size: st.size, mtimeMs: st.mtimeMs };
     handle.parsed = buildDerived({
       provider: handle.parsed.run.provider,
-      filePath: path,
-      fileName,
+      filePath: handle.parsed.run.filePath,
+      fileName: handle.parsed.run.fileName,
       fileSizeBytes: st.size,
       mtimeMs: st.mtimeMs,
       events: handle.parsed.events,
@@ -215,12 +295,25 @@ export class RunWatcher {
   private async reparseAndReset(): Promise<void> {
     const { parseTraceFile } = await import('../core/run-builder.js');
     try {
+      const preservedTitle =
+        this.handle.parsed.run.provider === 'codex' ? this.handle.state.meta.title : undefined;
       const fresh = await parseTraceFile(this.handle.filePath, {
         provider: this.handle.parsed.run.provider,
       });
+      if (preservedTitle) {
+        fresh.state.meta.title = preservedTitle;
+        fresh.parsed.run.title = preservedTitle;
+      }
+      // Replace the full ParseHandle state atomically — including virtualRaw
+      // and ctx so OpenCode / Antigravity raw JSON stays in sync with events.
       this.handle.parsed = fresh.parsed;
+      this.handle.adapter = fresh.adapter;
       this.handle.state = fresh.state;
+      this.handle.ctx = fresh.ctx;
       this.handle.byteOffset = fresh.byteOffset;
+      this.handle.diskStamp = fresh.diskStamp;
+      this.handle.parsedAtMs = fresh.parsedAtMs;
+      this.handle.virtualRaw = fresh.virtualRaw;
       this.broadcast({ type: 'reset', ...this.payload() });
     } catch {
       /* keep old data on failure */
@@ -256,7 +349,8 @@ export class RunWatcher {
     }
   }
 
-  stop(): void {
+  /** Pause watchers/timers when the last subscriber disconnects (restartable on reconnect). */
+  private pauseIdle(): void {
     this.stopped = true;
     this.watcher?.close();
     this.watcher = null;
@@ -268,6 +362,10 @@ export class RunWatcher {
     this.heartbeat = null;
     if (this.debounceTimer) clearTimeout(this.debounceTimer);
     this.debounceTimer = null;
+  }
+
+  stop(): void {
+    this.pauseIdle();
     // Wake any parked connections.
     for (const client of this.clients) {
       try {

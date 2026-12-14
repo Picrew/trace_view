@@ -37,8 +37,10 @@ export interface ParseHandle {
   filePath: string;
   /** Byte offset just past the last parsed line. */
   byteOffset: number;
+  /** Physical on-disk stat (db + active WAL for agy; file stat for all others) for cache freshness. */
+  diskStamp: { size: number; mtimeMs: number };
   parsedAtMs: number;
-  /** OpenCode only: the full virtual JSONL text; raw-JSON slices read from here. */
+  /** OpenCode / Antigravity: the full virtual JSONL text; raw-JSON slices read from here. */
   virtualRaw?: string;
 }
 
@@ -114,7 +116,27 @@ export async function parseTraceFile(
     byteOffset = st.size;
   } else {
     for await (const line of readJsonlLines(filePath)) {
+      if (line.terminated === false) {
+        if (!line.text.trim()) {
+          byteOffset = line.offset + line.length;
+          continue;
+        }
+        let obj: unknown;
+        try {
+          obj = JSON.parse(line.text);
+        } catch {
+          // Unterminated EOF line that doesn't parse as JSON is likely an
+          // in-flight write: leave byteOffset at its start so live tail
+          // retries once the newline lands instead of permanently emitting unknown.
+          byteOffset = line.offset;
+          continue;
+        }
+        byteOffset = line.offset + line.length;
+        events.push(...adapter.parseLine(obj, { offset: line.offset, length: line.length }, state, ctx));
+        continue;
+      }
       byteOffset = line.offset + line.length + 1;
+      if (!line.text.trim()) continue;
       let obj: unknown;
       try {
         obj = JSON.parse(line.text);
@@ -147,7 +169,17 @@ export async function parseTraceFile(
     state,
   });
 
-  return { parsed, adapter, state, ctx, filePath, byteOffset, parsedAtMs: Date.now(), virtualRaw };
+  return {
+    parsed,
+    adapter,
+    state,
+    ctx,
+    filePath,
+    byteOffset,
+    diskStamp: { size: st.size, mtimeMs: st.mtimeMs },
+    parsedAtMs: Date.now(),
+    virtualRaw,
+  };
 }
 
 /** Recompute run metadata / stats / spans / file changes from the event list. */
@@ -269,9 +301,9 @@ export function buildDerived(input: {
       }
       case 'turn_boundary': {
         boundaries.push(e);
-        // Close previous model span at this boundary.
-        if (currentSpan && e.timestampMs !== undefined && e.timestampMs >= currentSpan.startMs) {
-          currentSpan.endMs = e.timestampMs;
+        // Close previous model span at its own last observed request event
+        // (never stretch it across inter-turn user wait/idle time).
+        if (currentSpan) {
           spans.push(currentSpan);
         }
         currentSpan = null;
@@ -293,14 +325,15 @@ export function buildDerived(input: {
         break;
     }
 
-    // Extend the open model span to the latest event of this request.
+    // Extend the open model span only with events belonging to this request,
+    // so inter-turn user messages or idle gaps never inflate modelTimeMs.
     if (currentSpan && e.kind !== 'turn_boundary' && e.timestampMs !== undefined) {
       if (e.requestIndex !== undefined && e.requestIndex !== currentSpanRequest) {
         // Event belongs to a different request (boundary missing) → close the span.
         currentSpan.endMs = Math.max(currentSpan.endMs, currentSpan.startMs);
         spans.push(currentSpan);
         currentSpan = null;
-      } else if (e.timestampMs >= currentSpan.startMs) {
+      } else if (e.requestIndex === currentSpanRequest && e.timestampMs >= currentSpan.startMs) {
         currentSpan.endMs = e.timestampMs;
       }
     }
@@ -433,6 +466,24 @@ export async function summarizeTraceFile(
       if (typeof o.payload.id === 'string') sessionId = o.payload.id;
       if (typeof o.payload.cwd === 'string') cwd = o.payload.cwd;
       if (typeof o.payload.git?.branch === 'string') gitBranch = o.payload.git.branch;
+    }
+    // pi session header: {"type":"session","id":...,"cwd":...}
+    if (adapter.id === 'pi' && o.type === 'session') {
+      if (typeof o.id === 'string') sessionId = o.id;
+      if (typeof o.cwd === 'string') cwd = o.cwd;
+    }
+    if (adapter.id === 'pi' && o.type === 'model_change' && typeof o.modelId === 'string') {
+      models.add(o.modelId);
+    }
+    // Legacy Codex v0 bare session header: {"id":...,"timestamp":...,"instructions":...}
+    if (
+      adapter.id === 'codex' &&
+      o.type === undefined &&
+      typeof o.id === 'string' &&
+      'instructions' in o
+    ) {
+      sessionId = o.id;
+      if (typeof o.cwd === 'string') cwd = o.cwd;
     }
     const t = headTitleOf(o);
     if (t) {

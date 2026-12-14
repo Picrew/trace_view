@@ -47,18 +47,20 @@ export function RunHeader({
               +{run.linesAdded} −{run.linesRemoved}
             </span>
           )}
-          {run.prLinks?.map((pr) => (
-            <a
-              key={pr.url}
-              className="run-pr"
-              href={pr.url}
-              target="_blank"
-              rel="noreferrer"
-              title={pr.url}
-            >
-              {pr.label}
-            </a>
-          ))}
+          {run.prLinks?.map((pr) =>
+            isSafeHttpUrl(pr.url) ? (
+              <a
+                key={pr.url}
+                className="run-pr"
+                href={pr.url}
+                target="_blank"
+                rel="noreferrer"
+                title={pr.url}
+              >
+                {pr.label}
+              </a>
+            ) : null,
+          )}
           <span className="run-range">
             {fmtDateTime(run.startedAt)} → {runDateTimeEnd(run)}
           </span>
@@ -94,6 +96,15 @@ export function RunHeader({
       </div>
     </div>
   );
+}
+
+function isSafeHttpUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
 }
 
 function runDateTimeEnd(run: TraceRun): string {

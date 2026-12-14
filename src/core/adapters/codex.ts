@@ -35,8 +35,10 @@ export interface CodexState extends ParserStateBase {
   firstUserTitle?: string;
   /** True once a v1+ turn_context line has been seen (v0 rollouts have none). */
   sawTurnContext: boolean;
-  /** requestIndex → token usage of that turn (from token_count.last_token_usage). */
-  turnUsage: Map<number, { inputTokens: number; outputTokens: number }>;
+  /** requestIndex → token usage of that turn (from token_count). */
+  turnUsage: Map<number, { inputTokens: number; outputTokens: number; cachedInputTokens?: number }>;
+  /** Cumulative session totals recorded at the start of the active turn (for exact multi-call turn deltas). */
+  turnStartUsage?: { inputTokens: number; outputTokens: number; cachedInputTokens: number };
   /** requestIndex → boundary event, patched in place when token_count arrives. */
   boundaries: Map<number, TurnBoundaryEvent>;
 }
@@ -139,6 +141,11 @@ export class CodexAdapter implements TraceAdapter<CodexState> {
           if (!state.meta.notes.includes(note)) state.meta.notes.push(note);
         }
         state.meta.usage.modelRequests = state.requestIndex + 1;
+        state.turnStartUsage = {
+          inputTokens: state.meta.usage.inputTokens,
+          outputTokens: state.meta.usage.outputTokens,
+          cachedInputTokens: state.meta.usage.cachedInputTokens,
+        };
         const boundary = mkEvent({
           kind: 'turn_boundary',
           requestIndex: state.requestIndex,
@@ -534,6 +541,8 @@ export class CodexAdapter implements TraceAdapter<CodexState> {
     switch (p?.type) {
       case 'token_count': {
         // Cumulative usage — take the latest value.
+        // Per OpenAI/Codex TokenUsage semantics, input_tokens already includes
+        // cached_input_tokens (total_tokens = input_tokens + output_tokens).
         const totals = p.info?.total_token_usage;
         if (totals && typeof totals === 'object') {
           const u = state.meta.usage;
@@ -545,23 +554,40 @@ export class CodexAdapter implements TraceAdapter<CodexState> {
           u.totalTokens = num(totals.total_tokens);
           u.modelRequests = state.requestIndex + 1;
         }
-        // last_token_usage is this turn's delta — fold it into the boundary row.
+        // Compute this turn's usage: prefer exact cumulative delta
+        // (total_token_usage - turnStartUsage) so multi-call turns stay exact
+        // and duplicate heartbeats are idempotent; fall back to last_token_usage.
         const last = p.info?.last_token_usage;
-        if (last && typeof last === 'object' && state.requestIndex >= 0) {
-          const boundary = state.boundaries.get(state.requestIndex);
-          const inTokens = num(last.input_tokens) + num(last.cached_input_tokens);
-          const outTokens = num(last.output_tokens);
-          if (boundary) {
-            boundary.usage = {
-              inputTokens: Math.max(boundary.usage?.inputTokens ?? 0, inTokens),
-              outputTokens: Math.max(boundary.usage?.outputTokens ?? 0, outTokens),
-            };
+        if (state.requestIndex >= 0 && ((totals && typeof totals === 'object') || (last && typeof last === 'object'))) {
+          let inTokens: number;
+          let outTokens: number;
+          let cachedTokens: number;
+          if (totals && typeof totals === 'object' && state.turnStartUsage) {
+            const deltaIn = num(totals.input_tokens) - state.turnStartUsage.inputTokens;
+            const deltaOut = num(totals.output_tokens) - state.turnStartUsage.outputTokens;
+            const deltaCached = num(totals.cached_input_tokens) - state.turnStartUsage.cachedInputTokens;
+            if (deltaIn >= 0 && deltaOut >= 0) {
+              inTokens = deltaIn;
+              outTokens = deltaOut;
+              cachedTokens = Math.max(0, deltaCached);
+            } else {
+              inTokens = num(last?.input_tokens ?? totals.input_tokens);
+              outTokens = num(last?.output_tokens ?? totals.output_tokens);
+              cachedTokens = num(last?.cached_input_tokens ?? totals.cached_input_tokens);
+            }
+          } else {
+            inTokens = num(last?.input_tokens ?? totals?.input_tokens);
+            outTokens = num(last?.output_tokens ?? totals?.output_tokens);
+            cachedTokens = num(last?.cached_input_tokens ?? totals?.cached_input_tokens);
           }
-          const prev = state.turnUsage.get(state.requestIndex) ?? { inputTokens: 0, outputTokens: 0 };
-          state.turnUsage.set(state.requestIndex, {
-            inputTokens: Math.max(prev.inputTokens, inTokens),
-            outputTokens: Math.max(prev.outputTokens, outTokens),
-          });
+          const turnU = {
+            inputTokens: inTokens,
+            outputTokens: outTokens,
+            ...(cachedTokens > 0 ? { cachedInputTokens: cachedTokens } : {}),
+          };
+          const boundary = state.boundaries.get(state.requestIndex);
+          if (boundary) boundary.usage = turnU;
+          state.turnUsage.set(state.requestIndex, turnU);
         }
         state.meta.skippedTypes['token_count'] = (state.meta.skippedTypes['token_count'] ?? 0) + 1;
         break;

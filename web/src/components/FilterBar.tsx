@@ -36,6 +36,8 @@ export function FilterBar({
   onStepMatch,
   onSelectMatch,
   searching,
+  searchTruncated = false,
+  hiddenMatchCount = 0,
   total,
   shown,
 }: {
@@ -49,6 +51,8 @@ export function FilterBar({
   /** Jump to an exact match (popover click) — sets the active index too. */
   onSelectMatch: (index: number) => void;
   searching: boolean;
+  searchTruncated?: boolean;
+  hiddenMatchCount?: number;
   total: number;
   shown: number;
 }): JSX.Element {
@@ -180,11 +184,20 @@ export function FilterBar({
           {searching && <span className="search-spinner" />}
           {search && !searching && matches.length > 0 && (
             <span className="search-nav" aria-label={`Match ${matchIndex + 1} of ${matches.length}`}>
+              {hiddenMatchCount > 0 && (
+                <button
+                  className="search-hidden-btn"
+                  title={`${hiddenMatchCount} match${hiddenMatchCount === 1 ? '' : 'es'} hidden by active filter — click to show all`}
+                  onClick={() => onToggle('__all')}
+                >
+                  {hiddenMatchCount} hidden
+                </button>
+              )}
               <button className="search-nav-btn" title="Previous match (Shift+Enter)" aria-label="Previous match" onClick={() => stepAndCollapse(-1)}>
                 ‹
               </button>
               <span className="search-nav-count">
-                {matchIndex + 1}/{matches.length}
+                {matchIndex + 1}/{matches.length}{searchTruncated ? '+' : ''}
               </span>
               <button className="search-nav-btn" title="Next match (Enter)" aria-label="Next match" onClick={() => stepAndCollapse(1)}>
                 ›
@@ -194,8 +207,13 @@ export function FilterBar({
           {search && popoverOpen && (
             <div className="search-results" onMouseDown={openPopover}>
               <div className="search-results-header">
-                {matches.length} match{matches.length === 1 ? '' : 'es'}
+                {matches.length}{searchTruncated ? '+' : ''} match{matches.length === 1 && !searchTruncated ? '' : 'es'}
                 {matches.length > 50 && <span className="search-results-more"> · showing first 50</span>}
+                {hiddenMatchCount > 0 && (
+                  <button className="search-results-show" onClick={() => onToggle('__all')}>
+                    · {hiddenMatchCount} hidden by filter (Show all)
+                  </button>
+                )}
               </div>
               <div className="search-results-list" ref={listRef}>
                 {matches.slice(0, 50).map((m, i) => (
