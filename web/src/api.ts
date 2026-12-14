@@ -19,6 +19,11 @@ export interface RunDetail {
   fileChanges: FileChangeSummary[];
 }
 
+export interface RunSnapshot extends RunDetail {
+  events: TraceEvent[];
+  revision: string;
+}
+
 export interface SearchMatch {
   eventId: string;
   seq: number;
@@ -46,15 +51,14 @@ async function json<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   library: (refresh = false) => json<LibraryResponse>(`/api/library${refresh ? '?refresh=1' : ''}`),
-  run: (runId: string) => json<RunDetail>(`/api/runs/${encodeURIComponent(runId)}`),
-  events: (runId: string) => json<{ events: TraceEvent[] }>(`/api/runs/${encodeURIComponent(runId)}/events`),
+  snapshot: (runId: string) => json<RunSnapshot>(`/api/runs/${encodeURIComponent(runId)}/snapshot`),
   raw: (runId: string, eventId: string) =>
     json<{ event: TraceEvent; raw: unknown }>(
       `/api/runs/${encodeURIComponent(runId)}/raw/${encodeURIComponent(eventId)}`,
     ),
-  search: (runId: string, q: string, limit = 200) =>
-    json<{ query: string; matches: SearchMatch[]; truncated?: boolean }>(
-      `/api/runs/${encodeURIComponent(runId)}/search?q=${encodeURIComponent(q)}&limit=${limit}`,
+  search: (runId: string, q: string, after: number, limit: number, signal: AbortSignal) =>
+    json<{ query: string; matches: SearchMatch[]; truncated: boolean; through: number }>(
+      `/api/runs/${encodeURIComponent(runId)}/search?q=${encodeURIComponent(q)}&limit=${limit}&after=${after}`, { signal },
     ),
   importPath: (path: string) =>
     json<{ imported: number; sessions: SessionSummary[] }>('/api/import', {
@@ -75,33 +79,56 @@ export const api = {
     }),
 };
 
+type Batch = RunDetail & { type: 'batch'; events: TraceEvent[]; updatedEvents?: TraceEvent[] };
+type Frame = Batch | (RunSnapshot & { type: 'reset' });
+
+/** Coalesce updates for one render. Later patches override even unrendered events. */
+export function mergeBatches(previous: RunSnapshot, batches: Batch[]): RunSnapshot {
+  const { run, spans, fileChanges } = batches[batches.length - 1];
+  const updates = new Map<number, TraceEvent>();
+  const appended: TraceEvent[] = [];
+  let last = previous.events.at(-1)?.seq ?? -1;
+  for (const batch of batches) {
+    for (const event of batch.events) {
+      if (event.seq <= last) continue;
+      appended.push(event);
+      last = event.seq;
+    }
+    for (const event of batch.updatedEvents ?? []) updates.set(event.seq, event);
+  }
+  let events = appended.length ? previous.events.concat(appended) : previous.events;
+  if (updates.size) events = events.map((event) => updates.get(event.seq) ?? event);
+  return { revision: previous.revision, run, spans, fileChanges, events };
+}
+
 export function openStream(
   runId: string,
-  cursor: number,
-  onBatch: (msg: {
-    events: TraceEvent[];
-    updatedEvents?: TraceEvent[];
-    run: TraceRun;
-    spans: TimelineSpan[];
-    fileChanges: FileChangeSummary[];
-  }) => void,
-  onReset: () => void,
+  revision: string,
+  onBatch: (batches: Batch[]) => void,
+  onReset: (snapshot: RunSnapshot) => void,
 ): () => void {
-  if (typeof EventSource === 'undefined') {
-    // Environment without SSE (very old browsers, test DOMs) — no live tail.
-    return () => undefined;
+  const es = new EventSource(`/api/runs/${encodeURIComponent(runId)}/stream?revision=${revision}`);
+  let queue: Batch[] = [];
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  function drain() {
+    clearTimeout(timer);
+    timer = undefined;
+    const batches = queue;
+    queue = [];
+    return batches;
   }
-  const es = new EventSource(
-    `/api/runs/${encodeURIComponent(runId)}/stream?cursor=${cursor}`,
-  );
   es.onmessage = (ev) => {
-    try {
-      const msg = JSON.parse(ev.data) as { type: string } & Parameters<typeof onBatch>[0];
-      if (msg.type === 'batch') onBatch(msg);
-      else if (msg.type === 'reset') onReset();
-    } catch {
-      /* ignore malformed frames */
+    const frame: Frame = JSON.parse(ev.data);
+    if (frame.type === 'reset') {
+      drain();
+      onReset(frame);
+    } else {
+      queue.push(frame);
+      timer ??= setTimeout(() => onBatch(drain()), 300);
     }
   };
-  return () => es.close();
+  return () => {
+    es.close();
+    drain();
+  };
 }

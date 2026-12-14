@@ -5,8 +5,9 @@ import type { DiscoveredSession, SessionSummary, TraceProvider } from '../core/s
 import { PARSER_VERSION } from '../core/schema.js';
 import { summarizeTraceFile } from '../core/run-builder.js';
 import { isZstdPath, ZSTD_SUPPORTED } from '../core/reader.js';
-import { readAgyAnnotationTitle, statAgyDb } from '../core/agy-projector.js';
+import { readAgyAnnotationTitle } from '../core/agy-projector.js';
 import { looksLikeOpencodeSession } from '../core/opencode-projector.js';
+import { sameSource, sourceStamp, type SourceStamp } from '../core/source-stamp.js';
 import { CodexTitleIndex } from './codex-index.js';
 
 /** Persisted per-file summary cache to keep library scans cheap. */
@@ -14,7 +15,9 @@ interface CacheFile {
   version: 1;
   /** Parser version the entries were written with — a bump invalidates all of them. */
   parserVersion?: number;
-  entries: Record<string, { size: number; mtimeMs: number; summary: SessionSummary }>;
+  codexIndex?: SourceStamp | null;
+  imports?: Record<string, TraceProvider>;
+  entries: Record<string, SourceStamp & { summary: SessionSummary }>;
 }
 
 export interface LibraryDirs {
@@ -52,11 +55,10 @@ function resolvedAgyDirs(dirs: LibraryDirs): string[] {
 }
 
 export class Library {
-  private cache = new Map<string, { size: number; mtimeMs: number; summary: SessionSummary }>();
+  private cache = new Map<string, SourceStamp & { summary: SessionSummary }>();
   private summaries = new Map<string, SessionSummary>(); // runId → summary
   private byPath = new Map<string, SessionSummary>();
-  /** Files manually imported during this server run; preserved across library rescans. */
-  private importedFiles = new Map<string, TraceProvider | undefined>();
+  private importedFiles = new Map<string, TraceProvider>();
   private cachePath: string;
   private lastScanMs = 0;
   private scanning: Promise<void> | null = null;
@@ -79,6 +81,7 @@ export class Library {
     try {
       const raw = await readFile(this.cachePath, 'utf8');
       const parsed = JSON.parse(raw) as CacheFile;
+      if (parsed.imports) this.importedFiles = new Map(Object.entries(parsed.imports));
       if (
         parsed.version === 1 &&
         parsed.entries &&
@@ -86,6 +89,7 @@ export class Library {
         parsed.parserVersion === PARSER_VERSION // older parser → stale summaries
       ) {
         this.cache = new Map(Object.entries(parsed.entries));
+        this.lastCodexIndexStats = parsed.codexIndex ?? null;
       }
     } catch {
       /* first run or corrupt cache */
@@ -99,6 +103,8 @@ export class Library {
       const payload: CacheFile = {
         version: 1,
         parserVersion: PARSER_VERSION,
+        imports: Object.fromEntries(this.importedFiles),
+        codexIndex: this.lastCodexIndexStats,
         entries: Object.fromEntries(this.cache),
       };
       const tmp = `${this.cachePath}.tmp`;
@@ -181,9 +187,7 @@ export class Library {
     // the index from disk first so renames invalidate stale titles even on cached scans.
     await this.codexTitles.ensureLoaded();
     const idxStats = this.codexTitles.stats();
-    const codexIndexChanged = this.lastCodexIndexStats
-      ? idxStats.mtimeMs !== this.lastCodexIndexStats.mtimeMs || idxStats.size !== this.lastCodexIndexStats.size
-      : false;
+    const codexIndexChanged = !this.lastCodexIndexStats || !sameSource(this.lastCodexIndexStats, idxStats);
     this.lastCodexIndexStats = idxStats;
 
     const summaries: SessionSummary[] = [];
@@ -193,24 +197,15 @@ export class Library {
       while (queue.length > 0) {
         const file = queue.shift();
         if (!file) break;
-        let st: { size: number; mtimeMs: number } | null;
-        try {
-          st = agyFiles.has(file) ? await statAgyDb(file) : await stat(file);
-        } catch {
-          this.importedFiles.delete(file);
-          continue;
-        }
+        const provider = opencodeFiles.has(file) ? 'opencode' : agyFiles.has(file) ? 'agy' : undefined;
+        const st = await sourceStamp(file, provider);
         if (!st) {
           this.importedFiles.delete(file);
+          this.cache.delete(file);
           continue;
         }
         const cached = this.cache.get(file);
-        if (
-          !force &&
-          cached &&
-          cached.size === st.size &&
-          cached.mtimeMs === st.mtimeMs
-        ) {
+        if (!force && cached && sameSource(cached, st)) {
           if (codexIndexChanged && cached.summary.provider === 'codex') {
             const parts = cached.summary.id.split(':');
             const sid = parts.length === 3 ? parts[1] : undefined;
@@ -238,16 +233,12 @@ export class Library {
           }
         }
         try {
-          const summary = await summarizeTraceFile(
-            file,
-            opencodeFiles.has(file) ? 'opencode' : agyFiles.has(file) ? 'agy' : undefined,
-            {
-              titleResolver: async (provider, sessionId) =>
-                provider === 'codex' ? this.codexTitles.get(sessionId) : undefined,
-            },
-          );
+          const summary = await summarizeTraceFile(file, provider, {
+            stamp: st,
+            titleResolver: this.resolveTitle,
+          });
           if (summary) {
-            this.cache.set(file, { size: st.size, mtimeMs: st.mtimeMs, summary });
+            this.cache.set(file, { ...st, summary });
             summaries.push(summary);
           } else {
             this.cache.delete(file);
@@ -269,6 +260,9 @@ export class Library {
     await this.saveCache();
   }
 
+  private resolveTitle = async (provider: TraceProvider, id: string) =>
+    provider === 'codex' ? this.codexTitles.get(id) : undefined;
+
   /** Register a manually imported file/directory immediately. */
   async importPath(inputPath: string): Promise<SessionSummary[]> {
     const files = new Set<string>();
@@ -277,6 +271,7 @@ export class Library {
     const st = await stat(inputPath);
     if (st.isDirectory()) {
       await collectJsonl(inputPath, files, 5);
+      await collectOpencodeSessions(inputPath, files, opencodeFiles);
       await collectAgyConversations(inputPath, files, agyFiles, new Set());
       dropShadowedZst(files);
     } else if (isLineTraceName(path.basename(inputPath)) || inputPath.endsWith('.json')) {
@@ -298,16 +293,17 @@ export class Library {
         : opencodeFiles.has(file)
           ? 'opencode'
           : undefined;
-      const fileStat = explicitProvider === 'agy' ? await statAgyDb(file) : await stat(file).catch(() => null);
+      const fileStat = await sourceStamp(file, explicitProvider);
+      if (!fileStat) continue;
       const summary = await summarizeTraceFile(file, explicitProvider, {
-        titleResolver: async (provider, sessionId) =>
-          provider === 'codex' ? this.codexTitles.get(sessionId) : undefined,
+        stamp: fileStat,
+        titleResolver: this.resolveTitle,
       });
-      if (summary && fileStat) {
-        this.importedFiles.set(file, explicitProvider ?? (summary.provider === 'agy' || summary.provider === 'opencode' ? summary.provider : undefined));
+      if (summary) {
+        this.importedFiles.set(file, summary.provider);
         this.summaries.set(summary.id, summary);
         this.byPath.set(file, summary);
-        this.cache.set(file, { size: fileStat.size, mtimeMs: fileStat.mtimeMs, summary });
+        this.cache.set(file, { ...fileStat, summary });
         out.push(summary);
       }
     }

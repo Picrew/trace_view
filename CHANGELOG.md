@@ -4,6 +4,19 @@ All notable changes to Trace Review. 每个版本的完整发布说明见 [`docs
 
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/);`0.0.x` 阶段属于早期开发,接口与存储格式可能变动。
 
+## [0.0.21] — 2026-12-14
+
+### Changed
+- Live 会话使用带版本的快照启动和重连。文件重置会清空旧批次，Request 的 Token 和耗时跟随事件更新。
+- 全文搜索按事件定位同一条记录中的多个结果，按需读取长输出，找到足够的结果后提前结束。Live 搜索只追加新命中。
+- Codex 识别 `exec_command` 和命令退出码。Errors 计入失败的工具结果，聚合工具行可分别查看调用与结果。
+
+### Fixed
+- 检测文件替换和原地截断后增长，移除已删除文件的缓存。超长 JSONL 首行支持按需读到 8 MiB。
+- OpenCode 支持导入 storage 目录并跟踪 message 和 part 的变化。重启时恢复手动导入，重新核对 Codex 标题索引。
+
+[完整发布说明](docs/releases/v0.0.21.md)
+
 ## [0.0.20] — 2026-12-14
 
 ### Security

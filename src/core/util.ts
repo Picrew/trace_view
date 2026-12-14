@@ -9,6 +9,7 @@ export function classifyTool(toolName: string): { category: ToolCategory; mcpSer
     n === 'bash' ||
     n === 'shell' ||
     n === 'exec' ||
+    n === 'exec_command' ||
     n === 'terminal' ||
     n === 'PowerShell' ||
     n === 'run_command' // agy (Antigravity)
@@ -70,6 +71,7 @@ export function toolSummary(toolName: string, input: unknown): string {
     Bash: ['command', 'cmd', 'script'],
     shell: ['command'],
     exec: ['cmd', 'command'],
+    exec_command: ['cmd', 'command'],
     Task: ['description', 'prompt', 'subagent_type'],
     WebFetch: ['url'],
     WebSearch: ['query'],

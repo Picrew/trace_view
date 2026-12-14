@@ -44,6 +44,7 @@ export function Inspector({
       <div className="inspector">
         <div className="inspector-header">
           <span>Inspector</span>
+          <button className="icon-btn" aria-label="Close inspector" onClick={onClose}><IconClose size={14} /></button>
         </div>
         <div className="inspector-empty">Select an event to inspect its metadata and raw JSON.</div>
       </div>

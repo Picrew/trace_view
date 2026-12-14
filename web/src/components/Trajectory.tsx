@@ -83,7 +83,7 @@ export function Trajectory({
       // Expand the containing aggregate/tool row if hidden.
       const row = rows[idx];
       if (row.kind === 'tool' || row.kind === 'aggregate') {
-        const key = row.kind === 'tool' ? row.key : row.key;
+        const key = row.key;
         setExpanded((prev) => (prev.has(key) ? prev : new Set(prev).add(key)));
       }
     }
@@ -494,6 +494,7 @@ function AggregateRow({
   matchEventIds: ReadonlySet<string>;
   activeMatchId: string | null;
 }): JSX.Element {
+  const [openTool, setOpenTool] = useState<string | null>(null);
   const counts = new Map<string, { n: number; cat: string }>();
   for (const p of pairs) {
     const name = p.call?.toolName ?? p.result?.toolName ?? '?';
@@ -539,9 +540,18 @@ function AggregateRow({
       </div>
       {expanded && (
         <div className="aggregate-body">
-          {pairs.map((p, i) => (
-            <ToolRow key={p.call?.id ?? p.result?.id ?? i} pair={p} expanded={false} onToggle={() => onSelect(p.call?.id ?? p.result?.id ?? '')} selectedEventId={selectedEventId} onSelect={onSelect} flat searchQuery={searchQuery} matchEventIds={matchEventIds} activeMatchId={activeMatchId} />
-          ))}
+          {pairs.map((pair) => {
+            const key = (pair.call ?? pair.result!).id;
+            return (
+              <ToolRow
+                key={key} pair={pair} flat
+                expanded={openTool === key}
+                onToggle={() => setOpenTool(openTool === key ? null : key)}
+                selectedEventId={selectedEventId} onSelect={onSelect}
+                searchQuery={searchQuery} matchEventIds={matchEventIds} activeMatchId={activeMatchId}
+              />
+            );
+          })}
         </div>
       )}
     </div>
@@ -607,6 +617,8 @@ function ToolRow({
           {dur !== undefined && <span className="tool-dur">{fmtDuration(dur)}</span>}
           {isError ? (
             <span className="tool-status err">error</span>
+          ) : result?.source.provider === 'codex' && result.resultKind === 'bash' && result.isError === undefined ? (
+            <span className="tool-status pending" title="Exit status unavailable">?</span>
           ) : result ? (
             <span className="tool-status ok" title="Succeeded">
               <IconCheck size={12} />

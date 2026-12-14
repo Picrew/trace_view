@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { appendFile, copyFile, cp, mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises';
+import { appendFile, copyFile, cp, mkdir, mkdtemp, readFile, rename, rm, unlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -159,7 +159,9 @@ describe('P1: imports, cache freshness, live tail lifecycle, and consistency', (
       await writeFile(extJsonl, userLine('external jsonl'));
       await copyFile(fixture('agy-conversation.db'), extDb);
 
-      for (const p of [extJsonl, extDb]) {
+      const storage = path.join(tmp, 'external', 'storage');
+      await cp(fixture('opencode-storage'), storage, { recursive: true });
+      for (const p of [extJsonl, extDb, storage]) {
         const res = await fetch(`${base}/api/import`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Origin: base },
@@ -174,6 +176,13 @@ describe('P1: imports, cache freshness, live tail lifecycle, and consistency', (
       const paths = new Set(afterRefresh.sessions.map((s) => s.filePath));
       expect(paths.has(extJsonl)).toBe(true);
       expect(paths.has(extDb)).toBe(true);
+      const session = path.join(storage, 'session/projhash1/ses_test0001.json');
+      expect(paths.has(session)).toBe(true);
+      const restarted = new Library(srv.library.getDirs());
+      await restarted.loadCache();
+      await restarted.scan();
+      expect(restarted.findByPath(session)?.provider).toBe('opencode');
+      expect(restarted.findByPath(extJsonl)).toBeDefined();
     } finally {
       srv.close();
       srv.server.closeAllConnections();
@@ -229,8 +238,10 @@ describe('P1: imports, cache freshness, live tail lifecycle, and consistency', (
       return r.json() as Promise<any>;
     };
     const readers = new Set<ReadableStreamDefaultReader<Uint8Array>>();
-    const openSse = async (runId: string, cursor: number) => {
-      const res = await fetch(`${base}runs/${encodeURIComponent(runId)}/stream?cursor=${cursor}`);
+    const openSse = async (runId: string, cursor: number, lastId?: string) => {
+      const res = await fetch(`${base}runs/${encodeURIComponent(runId)}/stream?cursor=${cursor}`, {
+        headers: lastId ? { 'Last-Event-ID': lastId } : {},
+      });
       expect(res.status).toBe(200);
       const reader = res.body!.getReader();
       readers.add(reader);
@@ -270,7 +281,16 @@ describe('P1: imports, cache freshness, live tail lifecycle, and consistency', (
       await waitUntil(() => s1.text.includes('two'), 'first batch');
       await s1.close();
       await waitUntil(() => !srv.cache.get(liveId)?.watcher?.subscriberCount, 'idle release');
-      const s2 = await openSse(liveId, 1);
+      const previous = (await get(`runs/${encodeURIComponent(liveId)}/snapshot`)).revision;
+      await appendFile(fLive, userLine('offline'));
+      const resumed = await openSse(liveId, 1, previous);
+      await waitUntil(() => resumed.text.includes('offline'), 'missed events replayed');
+      await resumed.close();
+      const reset = JSON.parse(resumed.text.split('data: ')[1]);
+      expect(reset.type).toBe('reset');
+      expect(reset.revision).not.toBe(previous);
+      expect(reset.events.map((e: { text: string }) => e.text)).toEqual(['one', 'two', 'offline']);
+      const s2 = await openSse(liveId, 2);
       await appendFile(fLive, userLine('three'));
       await waitUntil(() => s2.text.includes('three'), 'reconnect batch');
       await s2.close();
@@ -292,8 +312,20 @@ describe('P1: imports, cache freshness, live tail lifecycle, and consistency', (
       await sleep(30);
       await writeFile(fRewrite, userLine('omega')); // exact same byte length as 'alpha'
       await waitUntil(() => sRw.text.includes('"reset"'), 'same-size rewrite reset');
+      const runPath = `runs/${encodeURIComponent(rwId)}`;
+      expect((await get(runPath + '/events')).events[0].text).toBe('omega');
+      const replacement = path.join(dir, 'replacement');
+      await writeFile(replacement, userLine('delta') + userLine('extra'));
+      await rename(replacement, fRewrite);
+      expect((await get(runPath + '/events')).events[0].text).toBe('delta');
+      expect((await get(runPath + '/raw/e0')).raw.content).toBe('delta');
+      await writeFile(fRewrite, userLine('gamma') + userLine('in place and longer'));
+      expect((await get(runPath + '/events')).events[0].text).toBe('gamma');
       await sRw.close();
-      expect((await get(`runs/${encodeURIComponent(rwId)}/events`)).events[0].text).toBe('omega');
+      await unlink(fRewrite);
+      await get('library?refresh=1');
+      expect((await fetch(base + runPath + '/events')).status).toBe(404);
+      expect((await fetch(base + runPath + '/raw/e0')).status).toBe(404);
 
       // 5. OpenCode re-projection keeps events and virtualRaw in sync
       const sOc = await openSse(ocId, -1);
@@ -301,7 +333,7 @@ describe('P1: imports, cache freshness, live tail lifecycle, and consistency', (
       const origPart = JSON.parse(await readFile(partPath, 'utf8'));
       const newText = origPart.text.replace('bug', 'fix');
       await writeFile(partPath, JSON.stringify({ ...origPart, text: newText }));
-      await utimes(path.join(ocDir, 'session/projhash1/ses_test0001.json'), new Date(), new Date());
+      // Do not touch session metadata. The part itself must invalidate the projection.
       await waitUntil(() => sOc.text.includes('"reset"'), 'opencode reset');
       await sOc.close();
       const ocUser = (await get(`runs/${encodeURIComponent(ocId)}/events`)).events.find((e: any) => e.kind === 'user_message');
@@ -319,6 +351,12 @@ describe('P1: imports, cache freshness, live tail lifecycle, and consistency', (
       );
       await waitUntil(() => sCodex.text.includes('"totalTokens":110'), 'codex usage batch');
       expect(sCodex.text).toContain('"updatedEvents"');
+      await appendFile(fCodex, jsonl({
+        timestamp: at(2400), type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ text: 'done' }] },
+      }));
+      await waitUntil(() => sCodex.text.includes('done'), 'codex duration batch');
+      const last = sCodex.text.split('data: ').at(-1)!;
+      expect(JSON.parse(last).updatedEvents).toMatchObject([{ kind: 'turn_boundary', durationMs: 2400 }]);
       await sCodex.close();
     } finally {
       await Promise.all([...readers].map((r) => r.cancel().catch(() => {})));

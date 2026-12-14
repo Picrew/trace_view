@@ -158,26 +158,41 @@ export async function* readJsonlLines(
   }
 }
 
-/** Read up to `bytes` from `position` and return the raw text. */
-export async function readSlice(
-  filePath: string,
-  position: number,
-  bytes: number,
-): Promise<string> {
-  if (isZstdPath(filePath)) return (await readZstdRange(filePath, position, bytes)).toString('utf8');
+// A short overlap lets the watcher tell an append from truncate-and-regrow.
+export const OVERLAP_BYTES = 128;
+
+export async function readOverlap(filePath: string, offset: number): Promise<Buffer> {
+  const length = Math.min(OVERLAP_BYTES, offset);
+  return readBytes(filePath, offset - length, length);
+}
+
+async function readBytes(filePath: string, position: number, bytes: number): Promise<Buffer> {
+  if (isZstdPath(filePath)) return readZstdRange(filePath, position, bytes);
   const handle = await open(filePath, 'r');
   try {
-    const buf = Buffer.alloc(Math.max(0, bytes));
+    const buf = Buffer.alloc(bytes);
     const { bytesRead } = await handle.read(buf, 0, bytes, position);
-    return buf.subarray(0, bytesRead).toString('utf8');
+    return buf.subarray(0, bytesRead);
   } finally {
     await handle.close();
   }
 }
 
+export async function readSlice(filePath: string, position: number, bytes: number): Promise<string> {
+  return (await readBytes(filePath, position, bytes)).toString('utf8');
+}
+
 /** Parsed JSON lines from the head of a file (a partial final line is dropped). */
 export async function readHeadLines(filePath: string, bytes: number): Promise<unknown[]> {
-  const raw = await readSlice(filePath, 0, bytes);
+  let head = await readBytes(filePath, 0, bytes);
+  // Extend the sniffing window only for oversized first records. Decode after
+  // finding the newline so a split UTF-8 character remains intact.
+  const max = 8 * 1024 * 1024;
+  while (bytes > 0 && head.length === bytes && bytes < max && !head.includes(0x0a)) {
+    bytes = Math.min(max, bytes * 2);
+    head = await readBytes(filePath, 0, bytes);
+  }
+  const raw = head.toString('utf8');
   const lines: unknown[] = [];
   for (const part of raw.split('\n')) {
     const s = part.trim();

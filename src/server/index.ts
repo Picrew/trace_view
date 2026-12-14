@@ -9,11 +9,12 @@ import type { Server } from 'node:http';
 import { Library, defaultDirs } from './scanner.js';
 import { RunCache, RunWatcher } from './run-cache.js';
 import { parseTraceFile, readEventRaw } from '../core/run-builder.js';
-import { statAgyDb } from '../core/agy-projector.js';
-import type { SessionSummary } from '../core/schema.js';
+import { sameSource, sourceStamp } from '../core/source-stamp.js';
 import {
   eventBySeq,
+  initSse,
   readBody,
+  runSnapshot,
   searchRun,
   sendError,
   sendJson,
@@ -280,7 +281,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     return;
   }
 
-  const runMatch = /^\/api\/runs\/([^/]+)(?:\/(events|stream|search|raw))?(?:\/([^/]+))?$/.exec(pathname);
+  const runMatch = /^\/api\/runs\/([^/]+)(?:\/(events|stream|search|raw|snapshot))?(?:\/([^/]+))?$/.exec(pathname);
   if (runMatch && method === 'GET') {
     const runId = runMatch[1];
     const sub = runMatch[2];
@@ -297,6 +298,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
         fileChanges: handle.parsed.fileChanges,
       });
     }
+    if (sub === 'snapshot') return sendJson(res, 200, runSnapshot(handle));
     if (sub === 'events') {
       return sendJson(res, 200, { events: handle.parsed.events.map(stripForTransport) });
     }
@@ -308,33 +310,27 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     }
     if (sub === 'search') {
       const q = String(url.query.q ?? '');
-      const limit = Math.min(500, Number(url.query.limit ?? 200) || 200);
-      const result = await searchRun(handle, q, limit);
-      return sendJson(res, 200, { query: q, matches: result.matches, truncated: result.truncated });
+      const limit = Math.max(1, Math.min(500, Math.floor(Number(url.query.limit)) || 200));
+      const after = Number(url.query.after);
+      const through = handle.parsed.events.at(-1)?.seq ?? -1;
+      const result = await searchRun(handle, q, limit, Number.isSafeInteger(after) ? after : -1);
+      return sendJson(res, 200, { query: q, through, ...result });
     }
     if (sub === 'stream') {
-      res.writeHead(200, {
-        'Content-Type': 'text/event-stream; charset=utf-8',
-        'Cache-Control': 'no-cache, no-transform',
-        Connection: 'keep-alive',
-      });
-      res.write(': connected\n\n');
+      initSse(res);
       if (!entry.watcher) entry.watcher = new RunWatcher(handle);
       entry.watcher.addClient(res);
-      // Initial delta: send everything after the cursor if provided.
-      const cursor = Number(url.query.cursor);
-      if (Number.isInteger(cursor) && cursor >= 0) {
-        const fresh = handle.parsed.events.filter((e) => e.seq > cursor);
-        if (fresh.length > 0) {
-          res.write(
-            `data: ${JSON.stringify({
-              type: 'batch',
-              events: fresh.map(stripForTransport),
-              run: handle.parsed.run,
-              spans: handle.parsed.spans,
-              fileChanges: handle.parsed.fileChanges,
-            })}\n\n`,
-          );
+      // EventSource automatically sends the last delivered id on reconnect.
+      // A cursor alone cannot recover resets or edits to existing requests.
+      const revision = req.headers['last-event-id'] ?? url.query.revision;
+      if (revision !== undefined) {
+        if (revision !== handle.revision) entry.watcher.sendSnapshot(res);
+      } else {
+        // Cursor-only clients still receive append deltas.
+        const cursor = Number(url.query.cursor);
+        if (Number.isInteger(cursor) && cursor >= 0) {
+          const fresh = handle.parsed.events.filter((e) => e.seq > cursor);
+          if (fresh.length) entry.watcher.sendDelta(res, fresh);
         }
       }
       return; // keep connection open
@@ -353,54 +349,34 @@ async function loadRun(ctx: Ctx, runId: string) {
   if (ctx.library.lastScan === 0 && !ctx.library.get(runId)) {
     await ctx.library.waitInitialScan();
   }
-  const cached = ctx.cache.get(runId);
-  const summary: SessionSummary | undefined = ctx.library.get(runId);
+  const summary = ctx.library.get(runId);
+  const stamp = summary && await sourceStamp(summary.filePath, summary.provider);
+  if (!summary || !stamp) {
+    ctx.cache.delete(runId);
+    return null;
+  }
 
-  if (cached) {
-    const targetPath = summary?.filePath ?? cached.handle.filePath;
-    const provider = summary?.provider ?? cached.handle.parsed.run.provider;
-    let diskSt: { size: number; mtimeMs: number } | null = null;
-    try {
-      diskSt = provider === 'agy' ? await statAgyDb(targetPath) : await stat(targetPath);
-    } catch {
-      diskSt = null;
-    }
-    const pathChanged = cached.handle.filePath !== targetPath;
-    const diskChanged =
-      diskSt !== null &&
-      (diskSt.size !== cached.handle.diskStamp.size ||
-        diskSt.mtimeMs !== cached.handle.diskStamp.mtimeMs);
-
-    if (!pathChanged && diskChanged && cached.watcher && cached.watcher.subscriberCount > 0) {
-      // Active SSE subscribers exist: sync via watcher so streams stay connected.
-      await cached.watcher.syncNow();
-      if (summary && (provider === 'codex' || provider === 'agy') && summary.title !== cached.handle.parsed.run.fileName) {
-        cached.handle.state.meta.title = summary.title;
-        cached.handle.parsed.run.title = summary.title;
-      }
-      return cached;
-    }
-    if (pathChanged || diskChanged) {
-      cached.watcher?.stop();
-      cached.watcher = null;
+  let entry = ctx.cache.get(runId);
+  if (entry && entry.handle.filePath !== summary.filePath) {
+    ctx.cache.delete(runId);
+    entry = undefined;
+  }
+  if (!entry || !sameSource(stamp, entry.handle.diskStamp)) {
+    if (entry?.watcher?.subscriberCount) {
+      await entry.watcher.syncNow(stamp);
     } else {
-      if (summary && (provider === 'codex' || provider === 'agy') && summary.title !== cached.handle.parsed.run.fileName) {
-        cached.handle.state.meta.title = summary.title;
-        cached.handle.parsed.run.title = summary.title;
-      }
-      return cached;
+      ctx.cache.delete(runId);
+      entry = ctx.cache.put(await parseTraceFile(summary.filePath, { provider: summary.provider, stamp }));
     }
   }
 
-  if (!summary) return null;
-  const handle = await parseTraceFile(summary.filePath, { provider: summary.provider });
-  // Codex rollouts carry no title — apply the official session-index title onto
-  // state.meta.title too so subsequent live-tail rebuilds preserve it.
-  if (handle.parsed.run.provider === 'codex' && summary.title !== handle.parsed.run.fileName) {
+  // Keep official index / annotation titles through future live rebuilds.
+  const { handle } = entry;
+  if ((summary.provider === 'codex' || summary.provider === 'agy') && summary.title !== handle.parsed.run.fileName) {
     handle.state.meta.title = summary.title;
     handle.parsed.run.title = summary.title;
   }
-  return ctx.cache.put(handle);
+  return entry;
 }
 
 const MIME: Record<string, string> = {

@@ -1,16 +1,14 @@
+import { randomUUID } from 'node:crypto';
 import type { ServerResponse } from 'node:http';
-import { stat, open } from 'node:fs/promises';
+import { watch } from 'node:fs';
+import { open } from 'node:fs/promises';
 import { Buffer } from 'node:buffer';
 import type { ParseHandle } from '../core/run-builder.js';
-import { buildDerived } from '../core/run-builder.js';
-import { isZstdPath } from '../core/reader.js';
-import { statAgyDb } from '../core/agy-projector.js';
+import { buildDerived, parseTraceFile } from '../core/run-builder.js';
+import { isZstdPath, OVERLAP_BYTES } from '../core/reader.js';
+import { fileStamp, sameSource, sourceStamp, type SourceStamp } from '../core/source-stamp.js';
 import type { TraceEvent } from '../core/schema.js';
-import { stripForTransport } from './api.js';
-
-interface Client {
-  res: ServerResponse;
-}
+import { runSnapshot, stripForTransport } from './api.js';
 
 /**
  * Watches an active trace file and pushes incremental unified events to SSE
@@ -18,14 +16,13 @@ interface Client {
  * `reset` and re-parses from byte 0).
  */
 export class RunWatcher {
-  private clients = new Set<Client>();
+  private clients = new Set<ServerResponse>();
   private watcher: import('node:fs').FSWatcher | null = null;
   private walWatcher: import('node:fs').FSWatcher | null = null;
   private pollTimer: NodeJS.Timeout | null = null;
   private debounceTimer: NodeJS.Timeout | null = null;
   private heartbeat: NodeJS.Timeout | null = null;
   private reading: Promise<void> | null = null;
-  private stopped = false;
 
   constructor(private handle: ParseHandle) {}
 
@@ -34,76 +31,39 @@ export class RunWatcher {
   }
 
   addClient(res: ServerResponse): void {
-    // Allow safe restart if this watcher previously went idle when the last
-    // subscriber disconnected.
-    const wasStopped = this.stopped;
-    if (wasStopped) this.stopped = false;
-
-    const client: Client = { res };
-    this.clients.add(client);
-    res.on('close', () => {
-      this.clients.delete(client);
-      if (this.clients.size === 0) this.pauseIdle();
-    });
-    res.on('error', () => {
-      this.clients.delete(client);
-      if (this.clients.size === 0) this.pauseIdle();
-    });
-    if (!this.watcher && !this.pollTimer && !this.stopped) this.start();
-    if (!this.heartbeat) {
-      this.heartbeat = setInterval(() => {
-        this.broadcastComment(': ping');
-      }, 15_000);
-      this.heartbeat.unref?.();
+    this.clients.add(res);
+    const remove = () => {
+      this.clients.delete(res);
+      if (!this.clients.size) this.pauseIdle();
+    };
+    res.once('close', remove);
+    res.once('error', remove);
+    if (this.clients.size === 1) {
+      this.start();
+      this.heartbeat = setInterval(() => this.writeAll(': ping\n\n'), 15_000);
+      this.heartbeat.unref();
+      this.scheduleRead();
     }
-    // Check immediately on reconnect in case lines arrived while idle.
-    if (wasStopped) this.scheduleRead();
   }
 
-  /** Force an immediate serialized sync against disk (used by HTTP loads on live runs). */
-  async syncNow(): Promise<void> {
-    if (this.reading) {
-      await this.reading;
-      return;
-    }
-    const p = this.readIncrement(true);
-    this.reading = p;
-    try {
-      await p;
-    } finally {
-      if (this.reading === p) this.reading = null;
-    }
+  /** Both HTTP reads and fs notifications join the same in-flight sync. */
+  syncNow(stamp?: SourceStamp): Promise<void> {
+    this.reading ??= this.readIncrement(stamp).finally(() => { this.reading = null; });
+    return this.reading;
   }
 
   private start(): void {
-    void this.initWatcher();
-  }
-
-  private async initWatcher(): Promise<void> {
-    const fs = await import('node:fs');
-    try {
-      this.watcher = fs.watch(this.handle.filePath, { persistent: false }, () => {
-        this.scheduleRead();
-      });
-      this.watcher.on('error', () => {
-        this.fallbackToPolling();
-      });
-    } catch {
-      this.fallbackToPolling();
-    }
-    if (this.handle.adapter.id === 'agy') {
+    const listen = (file: string) => {
       try {
-        this.walWatcher = fs.watch(`${this.handle.filePath}-wal`, { persistent: false }, () => {
-          this.scheduleRead();
-        });
-        this.walWatcher.on('error', () => {
-          this.walWatcher?.close();
-          this.walWatcher = null;
-        });
+        const watcher = watch(file, { persistent: false }, () => this.scheduleRead());
+        watcher.on('error', () => watcher.close());
+        return watcher;
       } catch {
-        /* -wal may not exist yet; pollTimer covers it */
+        return null; // File or WAL not present yet. Polling remains active.
       }
-    }
+    };
+    this.watcher = listen(this.handle.filePath);
+    if (this.handle.adapter.id === 'agy') this.walWatcher = listen(this.handle.filePath + '-wal');
     // Poll as a safety net too — fs.watch can miss changes on network volumes.
     if (!this.pollTimer) {
       this.pollTimer = setInterval(() => this.scheduleRead(), 1_000);
@@ -111,85 +71,47 @@ export class RunWatcher {
     }
   }
 
-  private fallbackToPolling(): void {
-    // pollTimer already runs as a safety net; nothing else to do.
-  }
-
   private scheduleRead(): void {
-    if (this.stopped || this.clients.size === 0) return;
-    if (this.debounceTimer) return;
+    if (!this.clients.size || this.debounceTimer) return;
     this.debounceTimer = setTimeout(() => {
       this.debounceTimer = null;
-      void this.runRead();
+      // A writer can be replacing files mid-read. The next poll retries.
+      void this.syncNow().catch(() => {});
     }, 150);
     this.debounceTimer.unref?.();
   }
 
-  private async runRead(): Promise<void> {
-    if (this.reading) return;
-    const p = this.readIncrement(false);
-    this.reading = p;
-    try {
-      await p;
-    } finally {
-      if (this.reading === p) this.reading = null;
-    }
-  }
-
-  private async readIncrement(allowNoClients: boolean): Promise<void> {
-    if (this.stopped || (!allowNoClients && this.clients.size === 0)) return;
+  private async readIncrement(stamp?: SourceStamp): Promise<void> {
     const { handle } = this;
-    let st: { size: number; mtimeMs: number } | null;
-    try {
-      st =
-        handle.adapter.id === 'agy'
-          ? await statAgyDb(handle.filePath)
-          : await stat(handle.filePath);
-    } catch {
-      return; // file vanished; keep clients waiting
-    }
-    if (!st) return;
-
-    // OpenCode: watched file is the session metadata; messages live in other
-    // files. Any rewrite (mtime/size bump) → full re-projection + client reset.
-    // .zst: byteOffset counts decompressed bytes and a compressed file can't be
-    // appended to, so the same rule applies.
-    // agy: a conversation is one SQLite DB (+ optional -wal); steps are
-    // written in place, so any size/mtime change → full re-projection.
-    if (
-      handle.adapter.id === 'opencode' ||
-      handle.adapter.id === 'agy' ||
-      isZstdPath(handle.filePath)
-    ) {
-      if (st.mtimeMs !== handle.diskStamp.mtimeMs || st.size !== handle.diskStamp.size) {
-        await this.reparseAndReset();
-      } else {
-        this.touchStat(st);
-      }
-      return;
-    }
-
-    // Truncated / rotated → full re-parse and reset clients.
-    if (st.size < handle.byteOffset) {
-      await this.reparseAndReset();
-      return;
-    }
-    if (st.size === handle.byteOffset) {
-      // Same-size in-place rewrite: mtime changed even though byte count stayed equal.
-      if (st.mtimeMs !== handle.diskStamp.mtimeMs) {
-        await this.reparseAndReset();
-        return;
-      }
+    let st = stamp ?? await sourceStamp(handle.filePath, handle.adapter.id);
+    if (!st) return; // A rotation can briefly remove the file.
+    if (sameSource(st, handle.diskStamp)) {
       this.touchStat(st);
+      return;
+    }
+    // Only plain JSONL on the same inode is appendable.
+    if (handle.virtualRaw !== undefined || isZstdPath(handle.filePath)) {
+      await this.reparseAndReset(st);
       return;
     }
 
     const fh = await open(handle.filePath, 'r');
     try {
-      const length = st.size - handle.byteOffset;
-      const buf = Buffer.alloc(length);
-      const { bytesRead } = await fh.read(buf, 0, length, handle.byteOffset);
-      const chunk = buf.subarray(0, bytesRead);
+      st = fileStamp(await fh.stat());
+      if (st.identity !== handle.diskStamp.identity || st.size <= handle.diskStamp.size) {
+        await this.reparseAndReset(st);
+        return;
+      }
+      // Check the overlap in the same read as the new data. A single writer
+      // can truncate and regrow the file between two watcher notifications.
+      const start = handle.byteOffset - handle.overlap.length;
+      const buf = Buffer.alloc(st.size - start);
+      const { bytesRead } = await fh.read(buf, 0, buf.length, start);
+      if (!buf.subarray(0, handle.overlap.length).equals(handle.overlap)) {
+        await this.reparseAndReset(st);
+        return;
+      }
+      const chunk = buf.subarray(handle.overlap.length, bytesRead);
       // Byte-level 0x0A scan is UTF-8 safe even if a multi-byte sequence is
       // split across writes; never consume an unterminated trailing line.
       const lastNl = chunk.lastIndexOf(0x0a);
@@ -197,14 +119,14 @@ export class RunWatcher {
       const complete = chunk.subarray(0, lastNl + 1);
       const chunkStart = handle.byteOffset;
       handle.byteOffset += complete.length;
+      const end = handle.byteOffset - start;
+      handle.overlap = Buffer.from(buf.subarray(Math.max(0, end - OVERLAP_BYTES), end));
 
-      // Snapshot existing turn_boundary usages before parsing so metadata-only
-      // lines (e.g. Codex token_count) that mutate existing boundaries are
-      // surfaced to SSE clients too.
+      // Parsing updates usage, while buildDerived updates request duration.
       const boundarySnapshots = new Map<number, string>();
       for (const ev of handle.parsed.events) {
         if (ev.kind === 'turn_boundary') {
-          boundarySnapshots.set(ev.seq, JSON.stringify(ev.usage ?? null));
+          boundarySnapshots.set(ev.seq, JSON.stringify([ev.usage, ev.durationMs]));
         }
       }
 
@@ -248,39 +170,40 @@ export class RunWatcher {
         return;
       }
 
+      if (newEvents.length > 0) handle.parsed.events.push(...newEvents);
+      this.rebuild(st);
       const updatedEvents: TraceEvent[] = [];
       for (const ev of handle.parsed.events) {
         if (ev.kind === 'turn_boundary') {
           const prevSnap = boundarySnapshots.get(ev.seq);
-          if (prevSnap !== undefined && prevSnap !== JSON.stringify(ev.usage ?? null)) {
+          if (prevSnap !== undefined && prevSnap !== JSON.stringify([ev.usage, ev.durationMs])) {
             updatedEvents.push(ev);
           }
         }
       }
 
-      if (newEvents.length > 0) handle.parsed.events.push(...newEvents);
-      this.rebuild(st);
-      this.broadcast({
+      this.writeAll(this.frame({
         type: 'batch',
         events: newEvents.map(stripForTransport),
         ...(updatedEvents.length > 0 ? { updatedEvents: updatedEvents.map(stripForTransport) } : {}),
         ...this.payload(),
-      });
+      }));
     } finally {
       await fh.close();
     }
   }
 
-  private touchStat(st: { size: number; mtimeMs: number }): void {
-    this.handle.diskStamp = { size: st.size, mtimeMs: st.mtimeMs };
+  private touchStat(st: SourceStamp): void {
+    this.handle.diskStamp = st;
     this.handle.parsed.run.fileSizeBytes = st.size;
     this.handle.parsed.run.mtimeMs = st.mtimeMs;
     this.handle.parsed.run.live = Date.now() - st.mtimeMs < 5 * 60 * 1000;
   }
 
-  private rebuild(st: { size: number; mtimeMs: number }): void {
+  private rebuild(st: SourceStamp): void {
     const { handle } = this;
-    handle.diskStamp = { size: st.size, mtimeMs: st.mtimeMs };
+    handle.diskStamp = st;
+    handle.revision = randomUUID();
     handle.parsed = buildDerived({
       provider: handle.parsed.run.provider,
       filePath: handle.parsed.run.filePath,
@@ -292,35 +215,25 @@ export class RunWatcher {
     });
   }
 
-  private async reparseAndReset(): Promise<void> {
-    const { parseTraceFile } = await import('../core/run-builder.js');
-    try {
-      const preservedTitle =
-        this.handle.parsed.run.provider === 'codex' ? this.handle.state.meta.title : undefined;
-      const fresh = await parseTraceFile(this.handle.filePath, {
-        provider: this.handle.parsed.run.provider,
-      });
-      if (preservedTitle) {
-        fresh.state.meta.title = preservedTitle;
-        fresh.parsed.run.title = preservedTitle;
-      }
-      // Replace the full ParseHandle state atomically — including virtualRaw
-      // and ctx so OpenCode / Antigravity raw JSON stays in sync with events.
-      this.handle.parsed = fresh.parsed;
-      this.handle.adapter = fresh.adapter;
-      this.handle.state = fresh.state;
-      this.handle.ctx = fresh.ctx;
-      this.handle.byteOffset = fresh.byteOffset;
-      this.handle.diskStamp = fresh.diskStamp;
-      this.handle.parsedAtMs = fresh.parsedAtMs;
-      this.handle.virtualRaw = fresh.virtualRaw;
-      this.broadcast({ type: 'reset', ...this.payload() });
-    } catch {
-      /* keep old data on failure */
+  private async reparseAndReset(st: SourceStamp): Promise<void> {
+    const provider = this.handle.adapter.id;
+    const fresh = await parseTraceFile(this.handle.filePath, { provider, stamp: st });
+    const title = this.handle.state.meta.title;
+    if (provider === 'codex' && title && fresh.parsed.run.id === this.handle.parsed.run.id) {
+      fresh.state.meta.title = title;
+      fresh.parsed.run.title = title;
     }
+    const replaced = st.identity !== this.handle.diskStamp.identity;
+    Object.assign(this.handle, fresh);
+    // fs.watch follows the original inode. Projected sources use polling too.
+    if (replaced && !fresh.virtualRaw && this.clients.size) {
+      this.watcher?.close();
+      this.start();
+    }
+    this.writeAll(this.frame({ type: 'reset', ...runSnapshot(fresh) }));
   }
 
-  private payload(): { run: unknown; spans: unknown; fileChanges: unknown } {
+  private payload() {
     return {
       run: this.handle.parsed.run,
       spans: this.handle.parsed.spans,
@@ -328,30 +241,24 @@ export class RunWatcher {
     };
   }
 
-  private broadcast(msg: unknown): void {
-    const data = `data: ${JSON.stringify(msg)}\n\n`;
-    for (const client of this.clients) {
-      try {
-        client.res.write(data);
-      } catch {
-        this.clients.delete(client);
-      }
-    }
+  private frame(msg: unknown): string {
+    return 'id: ' + this.handle.revision + '\ndata: ' + JSON.stringify(msg) + '\n\n';
   }
 
-  private broadcastComment(comment: string): void {
-    for (const client of this.clients) {
-      try {
-        client.res.write(`${comment}\n\n`);
-      } catch {
-        this.clients.delete(client);
-      }
-    }
+  sendSnapshot(res: ServerResponse): void {
+    res.write(this.frame({ type: 'reset', ...runSnapshot(this.handle) }));
+  }
+
+  sendDelta(res: ServerResponse, events: TraceEvent[]): void {
+    res.write(this.frame({ type: 'batch', events: events.map(stripForTransport), ...this.payload() }));
+  }
+
+  private writeAll(frame: string): void {
+    for (const response of this.clients) response.write(frame);
   }
 
   /** Pause watchers/timers when the last subscriber disconnects (restartable on reconnect). */
   private pauseIdle(): void {
-    this.stopped = true;
     this.watcher?.close();
     this.watcher = null;
     this.walWatcher?.close();
@@ -366,14 +273,7 @@ export class RunWatcher {
 
   stop(): void {
     this.pauseIdle();
-    // Wake any parked connections.
-    for (const client of this.clients) {
-      try {
-        client.res.end();
-      } catch {
-        /* ignore */
-      }
-    }
+    for (const response of this.clients) response.end();
     this.clients.clear();
   }
 }
@@ -396,13 +296,16 @@ export class RunCache {
     return entry;
   }
 
+  delete(runId: string): void {
+    this.entries.get(runId)?.watcher?.stop();
+    this.entries.delete(runId);
+  }
+
   put(handle: ParseHandle): CacheEntry {
     const existing = this.entries.get(handle.parsed.run.id);
-    if (existing) {
-      existing.handle = handle;
-      existing.lastAccess = Date.now();
-      return existing;
-    }
+    // Another HTTP request may have populated the cache while parsing.
+    // Never detach a live watcher from its handle.
+    if (existing) return existing;
     const entry: CacheEntry = { handle, watcher: null, lastAccess: Date.now() };
     this.entries.set(handle.parsed.run.id, entry);
     this.evictIfNeeded();
@@ -415,8 +318,7 @@ export class RunCache {
     for (const [id, entry] of sorted) {
       if (this.entries.size <= this.maxEntries) break;
       if (entry.watcher && entry.watcher.subscriberCount > 0) continue; // busy live tail
-      entry.watcher?.stop();
-      this.entries.delete(id);
+      this.delete(id);
     }
   }
 }

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { FileChangeSummary, SessionSummary, TimelineSpan, TraceEvent, TraceRun } from './types.js';
-import { api, openStream, type SearchMatch } from './api.js';
+import type { SessionSummary } from './types.js';
+import { api, mergeBatches, openStream, type RunSnapshot, type SearchMatch } from './api.js';
+import { useTraceSearch } from './useTraceSearch.js';
 import { SessionLibrary } from './components/SessionLibrary.js';
 import { RunHeader } from './components/RunHeader.js';
 import { Timeline } from './components/Timeline.js';
@@ -18,20 +19,15 @@ export function App(): JSX.Element {
   // Set by the native macOS shell (injected user script) — enables the
   // "open this view in the browser" entry that the shell provides.
   const [shellMode] = useState(() => (window as any).__TRACE_REVIEW_APP__ === true);
-  const [run, setRun] = useState<TraceRun | null>(null);
-  const [spans, setSpans] = useState<TimelineSpan[]>([]);
-  const [fileChanges, setFileChanges] = useState<FileChangeSummary[]>([]);
-  const [events, setEvents] = useState<TraceEvent[]>([]);
+  const [snapshot, setSnapshot] = useState<RunSnapshot | null>(null);
+  const [liveSource, setLiveSource] = useState<{ id: string; revision: string } | null>(null);
+  const { run, events = [], spans = [], fileChanges = [] } = snapshot ?? {};
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [selectedEventId, setSelectedEventId] = useState<string | null>(null);
   const [autoScrollSeq, setAutoScrollSeq] = useState(0);
   const [filters, setFilters] = useState<FilterState>({ active: new Set() });
   const [search, setSearch] = useState('');
-  const [matches, setMatches] = useState<SearchMatch[]>([]);
-  const [searchTruncated, setSearchTruncated] = useState(false);
-  const [matchIndex, setMatchIndex] = useState(-1);
-  const [searching, setSearching] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [filesOpen, setFilesOpen] = useState(false);
   const loadRunRef = useRef(0);
@@ -69,52 +65,23 @@ export function App(): JSX.Element {
     }
     setLoading(true);
     setLoadError(null);
-    setRun(null);
-    setEvents([]);
-    setSpans([]);
-    setFileChanges([]);
+    setLiveSource(null);
+    setSnapshot(null);
     setSelectedEventId(null);
     setInspectorOpen(false);
     setFilesOpen(false);
     setFilters({ active: new Set() });
     setSearch('');
-    setMatches([]);
-    setSearchTruncated(false);
-    setMatchIndex(-1);
     try {
-      const detail = await api.run(runId);
+      const initial = await api.snapshot(runId);
       if (token !== loadRunRef.current) return;
-      if (!detail.run) throw new Error('Run detail unavailable');
-      setRun(detail.run);
-      setSpans(detail.spans ?? []);
-      setFileChanges(detail.fileChanges ?? []);
-      const ev = await api.events(runId);
-      if (token !== loadRunRef.current) return;
-      setEvents(Array.isArray(ev.events) ? ev.events : []);
+      setSnapshot(initial);
+      if (initial.run.live) setLiveSource({ id: runId, revision: initial.revision });
     } catch (e) {
       if (token !== loadRunRef.current) return;
       setLoadError((e as Error).message);
     } finally {
       if (token === loadRunRef.current) setLoading(false);
-    }
-  }, []);
-
-  // Background refresh used by SSE `reset` (OpenCode / Antigravity re-projection
-  // or JSONL truncation): swaps run/events in place without clearing active
-  // filters, search query, inspector state, or flashing the loading screen.
-  const refreshRunInPlace = useCallback(async (runId: string) => {
-    const token = loadRunRef.current;
-    try {
-      const detail = await api.run(runId);
-      if (token !== loadRunRef.current || !detail.run) return;
-      const ev = await api.events(runId);
-      if (token !== loadRunRef.current) return;
-      setRun(detail.run);
-      setSpans(detail.spans ?? []);
-      setFileChanges(detail.fileChanges ?? []);
-      setEvents(Array.isArray(ev.events) ? ev.events : []);
-    } catch {
-      /* keep current view on transient refresh failure */
     }
   }, []);
 
@@ -134,122 +101,28 @@ export function App(): JSX.Element {
     return () => window.removeEventListener('hashchange', applyHash);
   }, [loadRun]);
 
-  // --- live tail ---
-  // SSE batches are merged and applied at most every 300ms — a chatty agent
-  // (or the session running THIS tool) writes many lines per second, and
-  // re-rendering the whole trajectory per batch makes the UI jitter.
+  // Only a new session starts a subscription. A reset replaces the whole
+  // snapshot synchronously, without losing filters or racing another fetch.
   useEffect(() => {
-    if (!run || !run.live || !selectedId) return;
-    const cursor = events.length > 0 ? events[events.length - 1].seq : -1;
-    let pending: TraceEvent[] = [];
-    let pendingUpdates = new Map<number, TraceEvent>();
-    let latest: { run: TraceRun; spans: TimelineSpan[]; fileChanges: FileChangeSummary[] } | null = null;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const flush = () => {
-      timer = null;
-      const fresh = pending;
-      const updates = pendingUpdates;
-      const meta = latest;
-      pending = [];
-      pendingUpdates = new Map();
-      latest = null;
-      if (fresh.length > 0 || updates.size > 0) {
-        setEvents((prev) => {
-          let next = prev;
-          if (updates.size > 0) {
-            let changed = false;
-            next = prev.map((e) => {
-              const repl = updates.get(e.seq);
-              if (repl) {
-                changed = true;
-                return repl;
-              }
-              return e;
-            });
-            if (!changed) next = prev;
-          }
-          if (fresh.length > 0) {
-            const lastSeq = next.length > 0 ? next[next.length - 1].seq : -1;
-            const add = fresh.filter((e) => e.seq > lastSeq);
-            if (add.length > 0) next = [...next, ...add];
-          }
-          return next;
-        });
-      }
-      if (meta) {
-        setRun(meta.run);
-        setSpans(meta.spans);
-        setFileChanges(meta.fileChanges);
-      }
-    };
-    const close = openStream(
-      selectedId,
-      cursor,
-      (msg) => {
-        if (msg.events.length > 0) pending = [...pending, ...msg.events];
-        if (msg.updatedEvents) {
-          for (const u of msg.updatedEvents) pendingUpdates.set(u.seq, u);
-        }
-        latest = { run: msg.run, spans: msg.spans, fileChanges: msg.fileChanges };
-        if (!timer) timer = setTimeout(flush, 300);
-      },
-      () => {
-        if (timer) clearTimeout(timer);
-        void refreshRunInPlace(selectedId);
+    if (!liveSource) return;
+    return openStream(
+      liveSource.id,
+      liveSource.revision,
+      (batches) => setSnapshot((prev) => prev && mergeBatches(prev, batches)),
+      (fresh) => {
+        setSnapshot(fresh);
+        setSelectedEventId((id) => fresh.events.some((e) => e.id === id) ? id : null);
       },
     );
-    return () => {
-      close();
-      if (timer) clearTimeout(timer);
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedId, run?.live]);
+  }, [liveSource]);
 
-  // --- search (debounced, server-side, race-safe) ---
-  useEffect(() => {
-    const q = search.trim();
-    if (!selectedId || !q) {
-      setMatches([]);
-      setSearchTruncated(false);
-      setMatchIndex(-1);
-      setSearching(false);
-      return;
-    }
-    let cancelled = false;
-    setSearching(true);
-    const t = setTimeout(() => {
-      api
-        .search(selectedId, q)
-        .then((r) => {
-          if (cancelled) return;
-          setMatches(r.matches);
-          setSearchTruncated(Boolean(r.truncated));
-          // Land on the first match so the user immediately sees WHERE the
-          // hit is (trajectory row mark + timeline outline), not just a list.
-          if (r.matches.length > 0) {
-            setMatchIndex(0);
-            setSelectedEventId(r.matches[0].eventId);
-            setAutoScrollSeq((n) => n + 1);
-          } else {
-            setMatchIndex(-1);
-          }
-        })
-        .catch(() => {
-          if (cancelled) return;
-          setMatches([]);
-          setSearchTruncated(false);
-          setMatchIndex(-1);
-        })
-        .finally(() => {
-          if (!cancelled) setSearching(false);
-        });
-    }, 250);
-    return () => {
-      cancelled = true;
-      clearTimeout(t);
-    };
-  }, [search, selectedId]);
-
+  const selectFirstHit = useCallback((id: string) => {
+    setSelectedEventId(id);
+    setAutoScrollSeq((n) => n + 1);
+  }, []);
+  const { matches, matchIndex, setMatchIndex, searching, searchTruncated } = useTraceSearch(
+    selectedId, snapshot?.revision, events.at(-1)?.seq ?? -1, search.trim(), selectFirstHit,
+  );
   const matchEventIds = useMemo(() => new Set(matches.map((m) => m.eventId)), [matches]);
   const activeMatch = matchIndex >= 0 && matchIndex < matches.length ? matches[matchIndex] : null;
 
