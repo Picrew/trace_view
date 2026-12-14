@@ -4,6 +4,7 @@ import { Buffer } from 'node:buffer';
 import type { ParseHandle } from '../core/run-builder.js';
 import { buildDerived } from '../core/run-builder.js';
 import { isZstdPath } from '../core/reader.js';
+import { statAgyDb } from '../core/agy-projector.js';
 import type { TraceEvent } from '../core/schema.js';
 import { stripForTransport } from './api.js';
 
@@ -19,6 +20,7 @@ interface Client {
 export class RunWatcher {
   private clients = new Set<Client>();
   private watcher: import('node:fs').FSWatcher | null = null;
+  private walWatcher: import('node:fs').FSWatcher | null = null;
   private pollTimer: NodeJS.Timeout | null = null;
   private debounceTimer: NodeJS.Timeout | null = null;
   private heartbeat: NodeJS.Timeout | null = null;
@@ -65,6 +67,19 @@ export class RunWatcher {
     } catch {
       this.fallbackToPolling();
     }
+    if (this.handle.adapter.id === 'agy') {
+      try {
+        this.walWatcher = fs.watch(`${this.handle.filePath}-wal`, { persistent: false }, () => {
+          this.scheduleRead();
+        });
+        this.walWatcher.on('error', () => {
+          this.walWatcher?.close();
+          this.walWatcher = null;
+        });
+      } catch {
+        /* -wal may not exist yet; pollTimer covers it */
+      }
+    }
     // Poll as a safety net too — fs.watch can miss changes on network volumes.
     this.pollTimer = setInterval(() => this.scheduleRead(), 2_000);
     this.pollTimer.unref?.();
@@ -87,26 +102,33 @@ export class RunWatcher {
   private async readIncrement(): Promise<void> {
     if (this.stopped || this.clients.size === 0) return;
     const { handle } = this;
-    let st;
+    let st: { size: number; mtimeMs: number } | null;
     try {
-      st = await stat(handle.filePath);
+      st =
+        handle.adapter.id === 'agy'
+          ? await statAgyDb(handle.filePath)
+          : await stat(handle.filePath);
     } catch {
       return; // file vanished; keep clients waiting
     }
+    if (!st) return;
 
     // OpenCode: watched file is the session metadata; messages live in other
     // files. Any rewrite (mtime bump) → full re-projection + client reset.
     // There is no cheap byte increment across a multi-file session.
     // .zst: byteOffset counts decompressed bytes and a compressed file can't be
     // appended to, so the same mtime-only rule applies.
-    // agy: a conversation is one SQLite DB; steps are appended in place, so a
-    // size/mtime bump → full re-projection (no cheap line increment exists).
+    // agy: a conversation is one SQLite DB (+ optional -wal); steps are
+    // written in place, so any size/mtime change → full re-projection.
     if (
       handle.adapter.id === 'opencode' ||
       handle.adapter.id === 'agy' ||
       isZstdPath(handle.filePath)
     ) {
-      if (st.mtimeMs !== handle.parsed.run.mtimeMs) {
+      if (
+        st.mtimeMs !== handle.parsed.run.mtimeMs ||
+        (handle.adapter.id === 'agy' && st.size !== handle.parsed.run.fileSizeBytes)
+      ) {
         await this.reparseAndReset();
       } else {
         this.touchStat(st);
@@ -238,6 +260,8 @@ export class RunWatcher {
     this.stopped = true;
     this.watcher?.close();
     this.watcher = null;
+    this.walWatcher?.close();
+    this.walWatcher = null;
     if (this.pollTimer) clearInterval(this.pollTimer);
     this.pollTimer = null;
     if (this.heartbeat) clearInterval(this.heartbeat);

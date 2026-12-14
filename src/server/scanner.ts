@@ -5,6 +5,7 @@ import type { DiscoveredSession, SessionSummary, TraceProvider } from '../core/s
 import { PARSER_VERSION } from '../core/schema.js';
 import { summarizeTraceFile } from '../core/run-builder.js';
 import { isZstdPath, ZSTD_SUPPORTED } from '../core/reader.js';
+import { readAgyAnnotationTitle, statAgyDb } from '../core/agy-projector.js';
 import { CodexTitleIndex } from './codex-index.js';
 
 /** Persisted per-file summary cache to keep library scans cheap. */
@@ -21,21 +22,32 @@ export interface LibraryDirs {
   archivedCodexDir: string;
   opencodeDir: string;
   piDir: string;
-  agyDir: string;
+  /** Primary Antigravity conversations dir (kept for single-dir callers). */
+  agyDir?: string;
+  /** All Antigravity conversation roots (Desktop App + CLI). */
+  agyDirs?: string[];
   extraDirs: string[];
 }
 
 export function defaultDirs(): LibraryDirs {
   const home = os.homedir();
+  const agyDesktopDir = path.join(home, '.gemini', 'antigravity', 'conversations');
+  const agyCliDir = path.join(home, '.gemini', 'antigravity-cli', 'conversations');
   return {
     claudeDir: path.join(home, '.claude', 'projects'),
     codexDir: path.join(home, '.codex', 'sessions'),
     archivedCodexDir: path.join(home, '.codex', 'archived_sessions'),
     opencodeDir: path.join(home, '.local', 'share', 'opencode', 'storage'),
     piDir: path.join(home, '.pi', 'agent', 'sessions'),
-    agyDir: path.join(home, '.gemini', 'antigravity-cli', 'conversations'),
+    agyDir: agyDesktopDir,
+    agyDirs: [agyDesktopDir, agyCliDir],
     extraDirs: [],
   };
+}
+
+function resolvedAgyDirs(dirs: LibraryDirs): string[] {
+  const list = dirs.agyDirs && dirs.agyDirs.length > 0 ? dirs.agyDirs : dirs.agyDir ? [dirs.agyDir] : [];
+  return [...new Set(list.filter(Boolean))];
 }
 
 export class Library {
@@ -137,7 +149,10 @@ export class Library {
     await collectJsonl(this.dirs.archivedCodexDir, files, 1);
     await collectJsonl(this.dirs.piDir, files, 3);
     await collectOpencodeSessions(this.dirs.opencodeDir, files, opencodeFiles);
-    await collectAgyConversations(this.dirs.agyDir, files, agyFiles);
+    const seenAgyNames = new Set<string>();
+    for (const dir of resolvedAgyDirs(this.dirs)) {
+      await collectAgyConversations(dir, files, agyFiles, seenAgyNames);
+    }
     for (const dir of this.dirs.extraDirs) {
       await collectJsonl(dir, files, 4);
     }
@@ -158,12 +173,13 @@ export class Library {
       while (queue.length > 0) {
         const file = queue.shift();
         if (!file) break;
-        let st;
+        let st: { size: number; mtimeMs: number } | null;
         try {
-          st = await stat(file);
+          st = agyFiles.has(file) ? await statAgyDb(file) : await stat(file);
         } catch {
           continue;
         }
+        if (!st) continue;
         const cached = this.cache.get(file);
         if (
           !force &&
@@ -172,8 +188,16 @@ export class Library {
           cached.mtimeMs === st.mtimeMs &&
           !(codexIndexChanged && cached.summary.provider === 'codex')
         ) {
-          // Refresh only the `live` flag.
+          // Refresh the `live` flag, and pick up Antigravity renames from
+          // sibling annotations/<id>.pbtxt without re-projecting the whole DB
+          // when only last_user_view_time changed.
           cached.summary.live = Date.now() - st.mtimeMs < 5 * 60 * 1000;
+          if (cached.summary.provider === 'agy') {
+            const annTitle = await readAgyAnnotationTitle(file);
+            if (annTitle && cached.summary.title !== annTitle) {
+              cached.summary.title = annTitle;
+            }
+          }
           summaries.push(cached.summary);
           continue;
         }
@@ -212,21 +236,26 @@ export class Library {
   /** Register a manually imported file/directory immediately. */
   async importPath(inputPath: string): Promise<SessionSummary[]> {
     const files = new Set<string>();
+    const agyFiles = new Set<string>();
     const st = await stat(inputPath);
     if (st.isDirectory()) {
       await collectJsonl(inputPath, files, 5);
+      await collectAgyConversations(inputPath, files, agyFiles, new Set());
       dropShadowedZst(files);
     } else if (isLineTraceName(path.basename(inputPath)) || inputPath.endsWith('.json')) {
       files.add(inputPath);
+    } else if (inputPath.endsWith('.db')) {
+      files.add(inputPath);
+      agyFiles.add(inputPath);
     } else {
       throw new Error(
-        `Unsupported file type — expected .jsonl / .ndjson / .json${ZSTD_SUPPORTED ? ' / .jsonl.zst' : ''}`,
+        `Unsupported file type — expected .jsonl / .ndjson / .json / .db${ZSTD_SUPPORTED ? ' / .jsonl.zst' : ''}`,
       );
     }
     if (files.size === 0) throw new Error('No trace files found in that path');
     const out: SessionSummary[] = [];
     for (const file of files) {
-      const summary = await summarizeTraceFile(file);
+      const summary = await summarizeTraceFile(file, agyFiles.has(file) ? 'agy' : undefined);
       if (summary) {
         this.summaries.set(summary.id, summary);
         this.byPath.set(file, summary);
@@ -275,7 +304,8 @@ function dropShadowedZst(files: Set<string>): void {
 }
 
 /**
- * agy (Antigravity CLI) stores one conversation per SQLite DB under
+ * Antigravity (Desktop App + `agy` CLI) stores one conversation per SQLite DB
+ * under `~/.gemini/antigravity/conversations/<uuid>.db` and
  * `~/.gemini/antigravity-cli/conversations/<uuid>.db`. Collect them; the
  * projector decodes steps (SQLite + protobuf) via node:sqlite.
  */
@@ -283,6 +313,7 @@ async function collectAgyConversations(
   dir: string,
   out: Set<string>,
   agyFiles: Set<string>,
+  seenNames: Set<string>,
 ): Promise<void> {
   let entries: import('node:fs').Dirent[];
   try {
@@ -293,6 +324,9 @@ async function collectAgyConversations(
   for (const f of entries) {
     if (!f.isFile() || !f.name.endsWith('.db')) continue;
     // Skip SQLite sidecar files (-wal/-shm have dotted names, not .db).
+    // Deduplicate by filename across Desktop and CLI roots (first root wins).
+    if (seenNames.has(f.name)) continue;
+    seenNames.add(f.name);
     const p = path.join(dir, f.name);
     out.add(p);
     agyFiles.add(p);

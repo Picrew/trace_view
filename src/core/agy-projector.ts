@@ -1,29 +1,39 @@
-import { stat } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
+import { statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { Buffer } from 'node:buffer';
 import type { RawLine } from './reader.js';
 
 /**
- * agy (Antigravity CLI, binary at ~/.local/bin/agy) stores each conversation
- * as one SQLite database with protobuf blobs:
+ * Antigravity (both the Desktop App and the `agy` CLI) stores each
+ * conversation as one SQLite database with protobuf blobs under:
  *
- *   ~/.gemini/antigravity-cli/conversations/<cascadeId>.db
+ *   ~/.gemini/antigravity/conversations/<cascadeId>.db      (Desktop / 2.0 App)
+ *   ~/.gemini/antigravity-cli/conversations/<cascadeId>.db  (CLI / `agy`)
  *
+ * Sibling official UI titles live in `../annotations/<cascadeId>.pbtxt`.
+ * Active Desktop conversations use SQLite WAL mode (`<cascadeId>.db-wal`).
+ *
+ *     trajectory_meta(trajectory_id, cascade_id, trajectory_type, source)
  *     steps(idx, step_type, status, has_subtrajectory, metadata,
  *           error_details, step_payload, …)   — one row per step
  *     gen_metadata(idx, data)                 — one row per model generation
  *     trajectory_metadata_blob(id='main', data) — session-level metadata
  *
- * Decoded protobuf layout (reverse-engineered, v1.5.18):
+ * Decoded protobuf layout (reverse-engineered, v1.5.18 + Desktop 2.0):
  *
  *   step_payload.1  step_type enum:
  *       14 = user prompt, 15 = model generation (assistant),
- *      132 = tool call result, 101 = injected reminder, 23 = session summary
- *   step_payload.4  status enum: 3 = done, 6 = cancelled, 7 = error
+ *       17 = API / agent error, 23 = session summary,
+ *      101 = injected reminder, 132 = tool call result
+ *   step_payload.4  status enum:
+ *       1 = pending, 2 = running, 3 = done, 4 = invalid/rejected,
+ *       5 = cleared/compacted, 6 = cancelled, 7 = error
  *   step_payload.5  step header:
  *       .1 = created (secs), .2 = nanos, .3 kind?, .4 = tool call info
- *           { 1: call_id, 3: args json }, .6/.7/.8 = gen timing
+ *           { 1: call_id, 2: tool_name, 3: args json }, .6/.7/.8 = gen timing
  *           (first update / done), .9 = usage { 1: model enum, 2: input,
  *           3: output, 5: reasoning }, .12 = author client id,
  *       .20 = lineage { 1: trajectoryId, 2: step idx, 3: generation ordinal,
@@ -32,26 +42,31 @@ import type { RawLine } from './reader.js';
  *   step_payload.20 assistant payload { 1/.8: final text (identical),
  *           3: thinking preview, 7: tool calls
  *           { 1: call_id, 2: tool name, 3: args json }, 12: finish enum }
+ *   step_payload.24 error step payload { 3: { 1: summary, 2: message,
+ *           3: detail, 7: status_code, 9: display_message } }
  *   step_payload.30 summary payload { 5: compaction summary text }
  *   step_payload.114 reminder payload { 1: text, 3: reminder key }
  *   step_payload.140 tool result payload { 1: kv metadata, 2: output
  *           { 1: output text, 3: detail { 10: terminal { 1: cmd, 2: cwd,
  *              3: exit code, 4: stdout, 5: ? } } , 7: output file url } }
- *   step_payload.31 error text (status=7 rows also carry error_details)
+ *   step_payload.31 error submessage { 2: short, 3: full } (also mirrored in
+ *           SQLite `error_details`; older synthetic fixtures may store plain UTF-8)
  *
  *   gen_metadata.data.19 model id string, .21 model display name,
  *           .1.4 usage { 2: input, 3: output, 5: reasoning }
- *   trajectory_metadata_blob.1 cwd url, .2 created, .3 trajectoryId,
- *           .6 cascadeId, .7 cwd, .18 project name
+ *   trajectory_metadata_blob.1 workspace msg { 1: cwd url } (or plain url),
+ *           .2 created, .3 trajectoryId, .5 parentCascadeId, .6 rootCascadeId,
+ *           .7 cwd url, .8 subagent spec { 1: type, 2: role, 3: prompt },
+ *           .18 project name (CLI) or project_id UUID (Desktop)
  *
  * The line-oriented pipeline (one JSONL = one run) consumes a virtual JSONL
  * stream projected from the DB (mirrors the OpenCode projector):
  *
- *   {"type":"agy_session", …}      — from trajectory_metadata_blob
+ *   {"type":"agy_session", …}      — from trajectory_metadata_blob + trajectory_meta + annotation
  *   {"type":"agy_step", …}         — one per steps row, payload flattened
  *
  * `loc` offsets point into this virtual stream; raw-JSON lookups slice it.
- * Live tail reuses the OpenCode mtime rule: any rewrite → full re-projection.
+ * Live tail uses WAL-aware stat (`.db` + `.db-wal`) and full re-projection.
  * See docs/trace-format-research.md §8.
  */
 export interface Projection {
@@ -63,8 +78,86 @@ export interface Projection {
 }
 
 export function looksLikeAgyConversation(filePath: string): boolean {
-  // …/antigravity-cli/conversations/<uuid>.db
-  return /[/\\]antigravity-cli[/\\]conversations[/\\][^/\\]+\.db$/.test(filePath);
+  // …/antigravity/conversations/<uuid>.db or …/antigravity-cli/conversations/<uuid>.db
+  return /[/\\]antigravity(?:-cli)?[/\\]conversations[/\\][^/\\]+\.db$/.test(filePath);
+}
+
+/**
+ * Stat an Antigravity SQLite DB including its active WAL sidecar (`<db>-wal`).
+ * Active Desktop conversations append turns to `-wal` without touching the main
+ * `.db` file until a checkpoint, so combining size and taking max(mtime) keeps
+ * cache invalidation, library ordering, `live` status, and live tail accurate.
+ */
+export async function statAgyDb(dbPath: string): Promise<{ size: number; mtimeMs: number } | null> {
+  const st = await stat(dbPath).catch(() => null);
+  if (!st?.isFile()) return null;
+  let size = st.size;
+  let mtimeMs = st.mtimeMs;
+  const wal = await stat(`${dbPath}-wal`).catch(() => null);
+  // Only count a non-empty WAL: a 0-byte -wal file is an idle checkpointed
+  // sidecar (or reader artifact) and must not bump mtime or live status.
+  if (wal?.isFile() && wal.size > 0) {
+    size += wal.size;
+    if (wal.mtimeMs > mtimeMs) mtimeMs = wal.mtimeMs;
+  }
+  return { size, mtimeMs };
+}
+
+/** Parse `title:"..."` from an Antigravity protobuf-text annotation file. */
+export function parsePbtxtTitle(raw: string): string | undefined {
+  const m = /(?:^|\s)title:\s*"((?:[^"\\]|\\.)*)"/.exec(raw);
+  if (!m) return undefined;
+  const escaped = m[1]!;
+  if (!escaped.includes('\\')) return escaped.trim() || undefined;
+  // Unescape prototext string escapes: standard (\n \r \t \" \\) and octal (\NNN bytes).
+  const bytes: number[] = [];
+  for (let i = 0; i < escaped.length; i++) {
+    const ch = escaped[i]!;
+    if (ch !== '\\' || i + 1 >= escaped.length) {
+      for (const b of Buffer.from(ch, 'utf8')) bytes.push(b);
+      continue;
+    }
+    const next = escaped[++i]!;
+    if (next >= '0' && next <= '7') {
+      let oct = next;
+      while (oct.length < 3 && i + 1 < escaped.length) {
+        const d = escaped[i + 1]!;
+        if (d >= '0' && d <= '7') {
+          oct += d;
+          i++;
+        } else {
+          break;
+        }
+      }
+      bytes.push(parseInt(oct, 8) & 0xff);
+    } else if (next === 'n') bytes.push(0x0a);
+    else if (next === 'r') bytes.push(0x0d);
+    else if (next === 't') bytes.push(0x09);
+    else if (next === '"' || next === "'" || next === '\\') bytes.push(next.charCodeAt(0));
+    else {
+      for (const b of Buffer.from(next, 'utf8')) bytes.push(b);
+    }
+  }
+  const decoded = Buffer.from(bytes).toString('utf8').trim();
+  return decoded || undefined;
+}
+
+/** Sibling annotation path: `<appDataDir>/annotations/<cascadeId>.pbtxt`. */
+export function agyAnnotationPath(dbPath: string): string {
+  const convDir = path.dirname(dbPath);
+  const appDataDir = path.dirname(convDir);
+  const cascadeId = path.basename(dbPath, '.db');
+  return path.join(appDataDir, 'annotations', `${cascadeId}.pbtxt`);
+}
+
+/** Official UI title from sibling `annotations/<cascadeId>.pbtxt`, if present. */
+export async function readAgyAnnotationTitle(dbPath: string): Promise<string | undefined> {
+  try {
+    const raw = await readFile(agyAnnotationPath(dbPath), 'utf8');
+    return parsePbtxtTitle(raw);
+  } catch {
+    return undefined;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -190,22 +283,70 @@ function fileUrlToPath(url: string | undefined): string | undefined {
 // A missing/incompatible module → agy sessions simply don't appear.
 // ---------------------------------------------------------------------------
 
+interface AgyStepRow {
+  idx: number;
+  step_type: number;
+  status: number;
+  payload: Uint8Array;
+  errorDetails?: Uint8Array | null;
+}
+
+interface AgyMetaRow {
+  cascade_id?: string | null;
+  trajectory_id?: string | null;
+  source?: number | null;
+}
+
 function openAgyDb(filePath: string): {
-  query: (sql: string) => { idx: number; step_type: number; status: number; payload: Uint8Array }[];
+  querySteps: () => AgyStepRow[];
   queryGen: (sql: string) => { idx: number; data: Uint8Array }[];
   queryOne: (sql: string) => { data: Uint8Array } | undefined;
+  queryMeta: () => AgyMetaRow | undefined;
   close(): void;
 } | null {
   try {
     // createRequire works in ESM (tsx/dev) and the CJS SEA bundle alike.
     const require = createRequire(import.meta.url);
     const { DatabaseSync } = require('node:sqlite') as typeof import('node:sqlite');
-    const db = new DatabaseSync(filePath, { readOnly: true });
+    // Use immutable=1 when no non-empty WAL exists so opening a WAL-mode DB
+    // never creates -wal/-shm sidecar files on disk; when a live WAL has
+    // uncheckpointed frames, open normally read-only so SQLite reads them.
+    let hasActiveWal = false;
+    try {
+      const wst = statSync(`${filePath}-wal`);
+      hasActiveWal = wst.isFile() && wst.size > 0;
+    } catch {
+      /* no -wal sidecar */
+    }
+    const target = hasActiveWal
+      ? filePath
+      : `${pathToFileURL(path.resolve(filePath)).href}?mode=ro&immutable=1`;
+    const db = new DatabaseSync(target, { readOnly: true });
     return {
-      query: (sql) =>
-        db.prepare(sql).all() as { idx: number; step_type: number; status: number; payload: Uint8Array }[],
+      querySteps: () => {
+        try {
+          return db
+            .prepare(
+              'SELECT idx, step_type, status, step_payload AS payload, error_details AS errorDetails FROM steps ORDER BY idx',
+            )
+            .all() as unknown as AgyStepRow[];
+        } catch {
+          return db
+            .prepare('SELECT idx, step_type, status, step_payload AS payload FROM steps ORDER BY idx')
+            .all() as unknown as AgyStepRow[];
+        }
+      },
       queryGen: (sql) => db.prepare(sql).all() as { idx: number; data: Uint8Array }[],
       queryOne: (sql) => db.prepare(sql).get() as { data: Uint8Array } | undefined,
+      queryMeta: () => {
+        try {
+          return db
+            .prepare('SELECT cascade_id, trajectory_id, source FROM trajectory_meta LIMIT 1')
+            .get() as AgyMetaRow | undefined;
+        } catch {
+          return undefined;
+        }
+      },
       close: () => db.close(),
     };
   } catch {
@@ -213,7 +354,7 @@ function openAgyDb(filePath: string): {
   }
 }
 
-/** Project one agy conversation DB into the virtual JSONL stream. */
+/** Project one Antigravity conversation DB into the virtual JSONL stream. */
 export async function projectAgyConversation(dbPath: string): Promise<Projection> {
   const st = await stat(dbPath).catch(() => null);
   if (!st?.isFile()) throw new Error(`not a file: ${dbPath}`);
@@ -221,10 +362,11 @@ export async function projectAgyConversation(dbPath: string): Promise<Projection
   const db = openAgyDb(dbPath);
   if (!db) throw new Error('agy sessions need node:sqlite (Node ≥ 22.5)');
 
+  const annTitle = await readAgyAnnotationTitle(dbPath);
   const texts: string[] = [];
   let skippedSteps = 0;
   try {
-    // --- session header (trajectory_metadata_blob id='main') ---
+    // --- session header (trajectory_metadata_blob id='main' + trajectory_meta) ---
     let session: Record<string, unknown> = { type: 'agy_session' };
     try {
       const row = db.queryOne("SELECT data FROM trajectory_metadata_blob WHERE id='main'");
@@ -232,6 +374,40 @@ export async function projectAgyConversation(dbPath: string): Promise<Projection
     } catch {
       /* table missing → default header */
     }
+    const metaRow = db.queryMeta();
+    if (metaRow) {
+      // Subagent DBs store the parent/root cascadeId in trajectory_metadata_blob.6,
+      // while trajectory_meta.cascade_id holds this DB's own unique conversation id.
+      if (typeof metaRow.cascade_id === 'string' && metaRow.cascade_id) {
+        if (
+          typeof session.cascadeId === 'string' &&
+          session.cascadeId &&
+          session.cascadeId !== metaRow.cascade_id &&
+          !session.parentCascadeId
+        ) {
+          session.parentCascadeId = session.cascadeId;
+        }
+        session.cascadeId = metaRow.cascade_id;
+      }
+      if (typeof metaRow.trajectory_id === 'string' && metaRow.trajectory_id) {
+        session.trajectoryId = metaRow.trajectory_id;
+      }
+      if (typeof metaRow.source === 'number') {
+        session.source = metaRow.source;
+      }
+    }
+    const surface =
+      session.source === 17
+        ? 'cli'
+        : session.source === 1
+          ? 'desktop'
+          : /[/\\]antigravity-cli[/\\]/.test(dbPath)
+            ? 'cli'
+            : /[/\\]antigravity[/\\]/.test(dbPath)
+              ? 'desktop'
+              : undefined;
+    if (surface) session.surface = surface;
+    if (annTitle) session.title = annTitle;
     texts.push(JSON.stringify(session));
 
     // --- model generations (per-request model + usage) ---
@@ -246,14 +422,15 @@ export async function projectAgyConversation(dbPath: string): Promise<Projection
     }
 
     // --- steps ---
-    let rows: { idx: number; step_type: number; status: number; payload: Uint8Array }[] = [];
+    let rows: AgyStepRow[] = [];
     try {
-      rows = db.query('SELECT idx, step_type, status, step_payload AS payload FROM steps ORDER BY idx');
+      rows = db.querySteps();
     } catch {
       /* empty projection */
     }
     for (const row of rows) {
-      const line = decodeStep(Buffer.from(row.payload), row.idx, row.status, (i) => gens.get(i));
+      const errBuf = row.errorDetails ? Buffer.from(row.errorDetails) : undefined;
+      const line = decodeStep(Buffer.from(row.payload), row.idx, row.status, (i) => gens.get(i), errBuf);
       if (line) texts.push(JSON.stringify(line));
       else skippedSteps++;
     }
@@ -276,15 +453,31 @@ function decodeSessionHeader(buf: Buffer): Record<string, unknown> | null {
   const fields = readFields(buf);
   if (!fields) return null;
   const out: Record<string, unknown> = { type: 'agy_session' };
-  const cwdUrl = strOf(fields.find((f) => f.field === 7)) ?? strOf(fields.find((f) => f.field === 1));
+  let cwdUrl = strOf(fields.find((f) => f.field === 7));
+  if (!cwdUrl) {
+    // Field 1 is a workspace message { 1: fileUrl } in Desktop DBs, or a plain URL in minimal fixtures.
+    const f1 = fields.find((f) => f.field === 1);
+    const f1Sub = fieldsOf(f1);
+    const nestedUrl = strOf(f1Sub?.find((x) => x.field === 1));
+    cwdUrl = nestedUrl?.startsWith('file://') ? nestedUrl : strOf(f1);
+  }
   const cwd = fileUrlToPath(cwdUrl);
   if (cwd) out.cwd = cwd;
   const created = tsOf(fieldsOf(fields.find((f) => f.field === 2)));
   if (created !== undefined) out.createdMs = created;
   const trajectoryId = strOf(fields.find((f) => f.field === 3));
   if (trajectoryId) out.trajectoryId = trajectoryId;
+  const parentCascadeId = strOf(fields.find((f) => f.field === 5));
+  if (parentCascadeId) out.parentCascadeId = parentCascadeId;
   const cascadeId = strOf(fields.find((f) => f.field === 6));
   if (cascadeId) out.cascadeId = cascadeId;
+  const subagent = fieldsOf(fields.find((f) => f.field === 8));
+  if (subagent) {
+    const subagentType = strOf(subagent.find((f) => f.field === 1));
+    const subagentRole = strOf(subagent.find((f) => f.field === 2));
+    if (subagentType) out.subagentType = subagentType;
+    if (subagentRole) out.subagentRole = subagentRole;
+  }
   const project = strOf(fields.find((f) => f.field === 18));
   if (project) out.project = project;
   return out;
@@ -301,11 +494,27 @@ function decodeGenMetadata(buf: Buffer): { model?: string; display?: string } | 
   return { model, display };
 }
 
+/** Decode protobuf error message `{ 2: short, 3: full }` or fall back to raw UTF-8 text. */
+function decodeErrorBlob(buf: Buffer | undefined): string | undefined {
+  if (!buf || buf.length === 0) return undefined;
+  const sub = readFields(buf);
+  if (sub && sub.length > 0) {
+    const msg =
+      strOf(sub.find((f) => f.field === 3)) ??
+      strOf(sub.find((f) => f.field === 2)) ??
+      strOf(sub.find((f) => f.field === 1));
+    if (msg && msg.trim()) return msg;
+  }
+  const raw = buf.toString('utf8');
+  return raw.trim() ? raw : undefined;
+}
+
 function decodeStep(
   buf: Buffer,
   idx: number,
   status: number,
   gens: (i: number) => { model?: string; display?: string } | undefined,
+  errorDetails?: Buffer,
 ): Record<string, unknown> | null {
   const fields = readFields(buf);
   if (!fields) return null;
@@ -348,11 +557,13 @@ function decodeStep(
       }
     }
 
-    // tool call info on tool-result steps (.4 { 1: call_id, 3: args })
+    // tool call info on tool-result steps (.4 { 1: call_id, 2: tool_name, 3: args })
     const callInfo = fieldsOf(header.find((f) => f.field === 4));
     if (callInfo) {
       const callId = strOf(callInfo.find((f) => f.field === 1));
       if (callId) out.callId = callId;
+      const toolName = strOf(callInfo.find((f) => f.field === 2));
+      if (toolName) out.toolName = toolName;
       const args = strOf(callInfo.find((f) => f.field === 3));
       if (args) {
         out.args = args;
@@ -482,8 +693,27 @@ function decodeStep(
     }
   }
 
-  // error text (.31) — status 6 = cancelled, 7 = error
-  const errorText = strOf(fields.find((f) => f.field === 31));
+  // error step payload (.24 { 3: { 1: summary, 2: message, 3: detail, 7: code, 9: display } })
+  const errorStep = fields.find((f) => f.field === 24);
+  if (errorStep?.bytes) {
+    const ef = readFields(errorStep.bytes);
+    const body = fieldsOf(ef?.find((f) => f.field === 3)) ?? ef;
+    if (body) {
+      const msg =
+        strOf(body.find((f) => f.field === 2)) ??
+        strOf(body.find((f) => f.field === 9)) ??
+        strOf(body.find((f) => f.field === 1));
+      const detail = strOf(body.find((f) => f.field === 3));
+      const code = numOf(body.find((f) => f.field === 7));
+      if (msg !== undefined) out.errorMessage = msg;
+      if (detail !== undefined && detail !== msg) out.errorDetail = detail;
+      if (code !== undefined) out.errorCode = code;
+    }
+  }
+
+  // error payload (.31) — protobuf { 2: short, 3: full } on real DBs, or plain text in synthetic fixtures;
+  // falls back to SQLite `error_details` column.
+  const errorText = decodeErrorBlob(fields.find((f) => f.field === 31)?.bytes) ?? decodeErrorBlob(errorDetails);
   if (errorText !== undefined) out.errorText = errorText;
 
   const stepType = numOf(fields.find((f) => f.field === 1));
@@ -491,8 +721,17 @@ function decodeStep(
   return out;
 }
 
-/** Conversation DBs live here (`~/.gemini/antigravity-cli/conversations`). */
-export function defaultAgyConversationsDir(): string {
+/** Conversation DB roots: Antigravity Desktop App + Antigravity CLI (`agy`). */
+export function defaultAgyConversationsDirs(): string[] {
   const home = process.env.HOME ?? '';
-  return home ? path.join(home, '.gemini', 'antigravity-cli', 'conversations') : '';
+  if (!home) return [];
+  return [
+    path.join(home, '.gemini', 'antigravity', 'conversations'),
+    path.join(home, '.gemini', 'antigravity-cli', 'conversations'),
+  ];
+}
+
+/** Primary conversation DB directory (`~/.gemini/antigravity/conversations`). */
+export function defaultAgyConversationsDir(): string {
+  return defaultAgyConversationsDirs()[0] ?? '';
 }

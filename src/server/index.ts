@@ -52,6 +52,7 @@ export interface ServerOptions {
   opencodeDir?: string;
   piDir?: string;
   agyDir?: string;
+  agyDirs?: string[];
   extraDirs?: string[];
 }
 
@@ -73,7 +74,13 @@ export function createTraceReviewServer(opts: ServerOptions = {}): Promise<Trace
   }
   if (opts.opencodeDir) dirs.opencodeDir = opts.opencodeDir;
   if (opts.piDir) dirs.piDir = opts.piDir;
-  if (opts.agyDir) dirs.agyDir = opts.agyDir;
+  if (opts.agyDirs && opts.agyDirs.length > 0) {
+    dirs.agyDirs = opts.agyDirs;
+    dirs.agyDir = opts.agyDirs[0];
+  } else if (opts.agyDir) {
+    dirs.agyDir = opts.agyDir;
+    dirs.agyDirs = [opts.agyDir];
+  }
   dirs.extraDirs = opts.extraDirs ?? [];
 
   const library = new Library(dirs);
@@ -265,11 +272,22 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
 async function loadRun(ctx: Ctx, runId: string) {
   const cached = ctx.cache.get(runId);
   const summary: SessionSummary | undefined = ctx.library.get(runId);
-  if (cached && summary && cached.handle.filePath !== summary.filePath) {
-    // Same run, new file (Codex compressed `x.jsonl` → `x.jsonl.zst`): re-parse.
+  if (
+    cached &&
+    summary &&
+    (cached.handle.filePath !== summary.filePath ||
+      (cached.handle.parsed.run.provider === 'agy' &&
+        (cached.handle.parsed.run.mtimeMs !== summary.mtimeMs ||
+          cached.handle.parsed.run.fileSizeBytes !== summary.fileSizeBytes)))
+  ) {
+    // Same run, new file (Codex compressed `x.jsonl` → `x.jsonl.zst`) or updated
+    // Antigravity SQLite/WAL DB: re-parse so detail view matches library.
     cached.watcher?.stop();
     cached.watcher = null;
   } else if (cached) {
+    if (summary && cached.handle.parsed.run.provider === 'agy' && summary.title) {
+      cached.handle.parsed.run.title = summary.title;
+    }
     return cached;
   }
   if (!summary) return null;

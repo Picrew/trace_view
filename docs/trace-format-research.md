@@ -278,33 +278,43 @@ part/msg_<id>/prt_<id>.json           每个消息部件一个文件(消息体�
 
 **Request boundary**:每条 assistant 消息一个(requestIndex 递增),usage 按 message 累加。live tail 与 Claude/Codex 相同(append-only NDJSON,通用增量路径直接可用)。
 
-## 8. agy (Antigravity CLI) 会话存储(v0.0.18,实测 1.5.18 / 9 DBs / 375-step 会话)
+## 8. Antigravity (桌面客户端 + CLI) 会话存储(v0.0.18–v0.0.19,实测 32 个桌面端 + 9 个 CLI DB)
 
-`~/.gemini/antigravity-cli/conversations/<cascadeId>.db` — **一个会话一个 SQLite 库**,blob 全是 protobuf(`exa.cortex_pb`):
+Antigravity 把每个会话存成一个 SQLite 库,blob 为 protobuf(`exa.cortex_pb`),但桌面客户端和早期终端 CLI 各自落盘在两个目录:
 
-- `steps(idx, step_type, status, has_subtrajectory, metadata, error_details, step_payload, …)` — 每步一行,按 idx 排序即时间序
+- 桌面客户端(Antigravity 2.0):`~/.gemini/antigravity/conversations/<cascadeId>.db`(同目录另有 2 个早期 IDE 遗留的加密 `.pb` 文件,非明文 protobuf)
+- 终端 CLI(`agy`):`~/.gemini/antigravity-cli/conversations/<cascadeId>.db`
+
+两个目录的 SQLite 表结构完全一致:
+
+- `trajectory_meta(trajectory_id, cascade_id, trajectory_type, source)` — 会话真实主键与来源(`source=1` 为桌面客户端,`source=17` 为 CLI)。子代理会话在 `trajectory_metadata_blob.6` 里放的是父会话的 `cascadeId`,所以必须以 `trajectory_meta.cascade_id` 为准,否则子代理会和父会话碰撞
+- `steps(idx, step_type, status, has_subtrajectory, metadata, error_details, step_payload, …)` — 每步一行,按 `idx` 排序即时间序
 - `gen_metadata(idx, data)` — 每次模型调用一行;`.1.19` = model id(`gemini-4-neon`)、`.1.21` = 显示名(`Gemini 4 Neon (XHigh)`)、`.1.4` = usage(**注意嵌在 `.1` wrapper 里**)
-- `trajectory_metadata_blob(id='main', data)` — 会话头:`.1/.7` cwd file URL、`.2` created、`.3` trajectoryId、`.6` cascadeId、`.18` project 名(常为 `default-cli-project`,此时用 cwd 目录名)
+- `trajectory_metadata_blob(id='main', data)` — 会话头:`.1` workspace 消息(`{1: cwd URL}` 或明文 URL)、`.2` created、`.3` trajectoryId、`.5` parentCascadeId(子代理)、`.6` rootCascadeId、`.7` cwd URL、`.8` subagent 规格(`{1: type, 2: role, 3: prompt}`)、`.18` 项目字段(遇到 UUID `project_id` 或 `default-cli-project` 占位值时改取 `cwd` 末级目录名)
+- 官方标题存放在同级 `../annotations/<cascadeId>.pbtxt`(`title:"..."`,与 `conversation_summaries.db` 100% 一致),`.db` 内部不保存重命名后的标题。点击会话会刷新文件里的 `last_user_view_time`,所以不能把 `.pbtxt` 的 mtime 算进会话排序时间
 
 **step_payload 顶层字段**(逆向):
 
 | 字段 | 含义 |
 |---|---|
-| `1` | step_type 枚举:**14=user prompt / 15=model generation / 132=tool result / 101=injected reminder / 23=session summary** |
-| `4` | status:3=done / 6=cancelled / 7=error |
+| `1` | step_type 枚举:**14=user prompt / 15=model generation / 17=API/agent error / 23=session summary / 101=injected reminder / 132=tool result** |
+| `4` | status:1=pending / 2=running / 3=done / 4=invalid args / 5=cleared(压缩清空,非错误) / 6=cancelled / 7=error |
 | `5` | step header(见下) |
 | `19` | user payload:`{2: text, 9: attachments(mime, path)}` |
 | `20` | assistant payload:`{1/8: final text(两者恒等,8 为全文)、3: thinking 预览、7: tool calls{1: call_id, 2: tool 名, 3: args JSON 字符串}、12: finish 枚举}` |
+| `24` | error step payload(`step_type=17`):`{3: {1: summary, 2: message, 3: detail, 7: HTTP code, 9: display}}` |
 | `30` | summary payload:`{5: 压缩摘要文本}` |
 | `114` | reminder payload:`{1: text, 3: reminder key}` |
 | `140` | tool result payload:`{1: kv 元数据(含 toolSummary/CommandLine)、2: 输出{1: 输出文本, 3: {10: {3: {1: cmd, 2: cwd, 3: exit code, 4: stdout}}}, 7: 全文输出文件 URL}}` |
-| `31` | 错误文本(status=7/6 时) |
+| `31` | 错误子消息 `{2: short, 3: full}`(status=4/6/7 时,与 SQLite `error_details` 列一致) |
 
-**step header(`5` 内)**:`.1` created{1:秒,2:纳秒}、`.6/.7/.8` gen 完成/结束时间、`.9` usage{2: input, 3: output, 5: reasoning}(只在 generation 步上)、`.20` lineage{1: trajectoryId, 2: step idx, **3: generation ordinal**, 4: cascadeId}、`.4` tool call 信息{1: call_id, 3: args}(只在 result 步上)。
+**step header(`5` 内)**:`.1` created{1:秒,2:纳秒}、`.6/.7/.8` gen 完成/结束时间、`.9` usage{2: input, 3: output, 5: reasoning}(只在 generation 步上)、`.20` lineage{1: trajectoryId, 2: step idx, **3: generation ordinal**, 4: cascadeId}、`.4` tool call 信息{1: call_id, **2: tool_name**, 3: args}(只在 result 步上)。
+
+**WAL 与只读打开**:桌面端运行中的会话处于 SQLite WAL 模式,新步骤直接写入 `<cascadeId>.db-wal`,在 checkpoint 前不会改主 `.db` 的大小和 mtime。`statAgyDb` 只在 `-wal` 非空(`size > 0`)时累加其大小并取最新 mtime,避免空 `-wal` 侧车文件把旧会话顶到列表最前。无活跃 WAL 时以 `file:…?mode=ro&immutable=1` 打开,不会在会话目录里留下任何 `-wal`/`-shm` 侧车文件。
 
 **Request boundary**:generation ordinal(`5.20.3`,gen0 省略)每换值开新 request;turn 的 usage/模型在 generation 步上,model 显示名按 ordinal 查 `gen_metadata`。**工具时长**:call 在 generation 步(created),result 步带真实 created → 配对即得真实时长(与 pi 相同的优势)。
 
-**投影**:SQLite 经 `node:sqlite`(Node ≥ 22.5,SEA 基座自带;缺库时该 provider 静默不出现)读出,protobuf 手工解码(`agy-projector.ts` 内置 ~80 行 wire-format reader),折叠成虚拟 JSONL(`agy_session` / `agy_step` 行),`loc` 指向虚拟流。live tail 与 OpenCode 同规则:mtime/size 变化 → 全量重投影 + reset。
+**投影**:SQLite 经 `node:sqlite`(Node ≥ 22.5,SEA 基座自带;缺库时该 provider 静默不出现)读出,protobuf 手工解码(`agy-projector.ts` 内置 wire-format reader),折叠成虚拟 JSONL(`agy_session` / `agy_step` 行),`loc` 指向虚拟流。live tail 同时监控 `.db` 与 `.db-wal`,变化后全量重投影并推送 SSE reset。
 
 **token 语义注意**:usage 的 `.5` reasoning token 量级可到 total 的 15×(thinking 全算 reasoning),input/output 与其他 provider 对齐;agy 无 cached token 概念(字段不存在)。
 

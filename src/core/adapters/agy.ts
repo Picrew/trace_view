@@ -1,5 +1,6 @@
 import type {
   AssistantMessageEvent,
+  ErrorEvent,
   EventLoc,
   ReasoningEvent,
   SyntheticMessageEvent,
@@ -18,17 +19,27 @@ export interface AgyState extends ParserStateBase {
   lastGenOrdinal: number;
   /** First user text → title fallback. */
   firstUserTitle?: string;
+  /** Subagent label fallback when there is no annotation title or user prompt. */
+  subagentTitle?: string;
 }
 
-/** Step type enums (agy 1.5.x). */
+/** Step type enums (Antigravity Desktop + CLI). */
 const STEP_USER = 14;
 const STEP_GENERATION = 15;
-const STEP_TOOL_RESULT = 132;
-const STEP_REMINDER = 101;
+const STEP_ERROR = 17;
 const STEP_SUMMARY = 23;
+const STEP_REMINDER = 101;
+const STEP_TOOL_RESULT = 132;
 
-/** Status enums: 3 = done, 6 = cancelled, 7 = error. */
-const STATUS_DONE = 3;
+/**
+ * Status enums: 1=pending, 2=running, 3=done, 4=invalid/rejected,
+ * 5=cleared/compacted, 6=cancelled, 7=error.
+ */
+const STATUS_INVALID = 4;
+const STATUS_CANCELLED = 6;
+const STATUS_ERROR = 7;
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
  * agy (Antigravity CLI) adapter — consumes the virtual JSONL produced by
@@ -71,17 +82,36 @@ export class AgyAdapter implements TraceAdapter<AgyState> {
   private parseSession(o: Record<string, any>, state: AgyState): TraceEvent[] {
     if (typeof o.cascadeId === 'string') state.meta.sessionId = o.cascadeId;
     else if (typeof o.trajectoryId === 'string') state.meta.sessionId = o.trajectoryId;
+    if (typeof o.title === 'string' && o.title.trim()) {
+      state.meta.title = oneLine(o.title, 200);
+    }
+    const rawProject = typeof o.project === 'string' ? o.project.trim() : '';
+    const isUsableProject =
+      rawProject.length > 0 && rawProject !== 'default-cli-project' && !UUID_RE.test(rawProject);
     if (typeof o.cwd === 'string') {
       state.meta.cwd = o.cwd;
-      if (typeof o.project !== 'string' || o.project === 'default-cli-project') {
+      if (!isUsableProject) {
         state.meta.project = o.cwd.split('/').filter(Boolean).pop() ?? o.cwd;
       }
     }
-    if (typeof o.project === 'string' && o.project && o.project !== 'default-cli-project') {
-      state.meta.project = o.project;
+    if (isUsableProject) {
+      state.meta.project = rawProject;
     }
     if (typeof o.createdMs === 'number') {
       state.meta.startedAt = new Date(o.createdMs).toISOString();
+    }
+    if (o.surface === 'desktop') state.meta.notes.push('Antigravity App');
+    else if (o.surface === 'cli') state.meta.notes.push('Antigravity CLI');
+
+    const parentId = typeof o.parentCascadeId === 'string' ? o.parentCascadeId : '';
+    if (parentId && parentId !== state.meta.sessionId) {
+      state.meta.notes.push(`subagent of ${parentId}`);
+    }
+    const subType = typeof o.subagentType === 'string' ? o.subagentType.trim() : '';
+    const subRole = typeof o.subagentRole === 'string' ? o.subagentRole.trim() : '';
+    if (subType || subRole) {
+      state.meta.notes.push(`subagent: ${[subType, subRole].filter(Boolean).join(' · ')}`);
+      state.subagentTitle = subType && subRole ? `[${subType}] ${subRole}` : subRole || subType;
     }
     return [];
   }
@@ -100,10 +130,11 @@ export class AgyAdapter implements TraceAdapter<AgyState> {
     if (createdMs !== undefined) this.trackSpan(state, createdMs);
     if (doneMs !== undefined) this.trackSpan(state, doneMs);
 
-    // Turn context for mid-turn steps (tool results, reminders): they belong
-    // to the currently open request, so request-scoped spans/durations and
+    // Turn context for mid-turn steps (tool results, reminders, API errors):
+    // they belong to the currently open request, so request-scoped spans and
     // per-turn last timestamps stay whole.
-    const inTurn = stepType === STEP_TOOL_RESULT || stepType === STEP_REMINDER;
+    const inTurn =
+      stepType === STEP_TOOL_RESULT || stepType === STEP_REMINDER || stepType === STEP_ERROR;
     const base = {
       timestamp,
       timestampMs: createdMs,
@@ -170,6 +201,27 @@ export class AgyAdapter implements TraceAdapter<AgyState> {
 
     if (stepType === STEP_GENERATION) {
       events.push(...this.parseGeneration(o, mkEvent, base, doneMs, state, ctx));
+      return events;
+    }
+
+    if (stepType === STEP_ERROR) {
+      const rawMsg =
+        (typeof o.errorMessage === 'string' && o.errorMessage) ||
+        (typeof o.errorDetail === 'string' && o.errorDetail) ||
+        (typeof o.errorText === 'string' && o.errorText) ||
+        'Antigravity API error';
+      const attemptMatch = /\(attempt\s+(\d+)\)/i.exec(rawMsg);
+      const retryAttempt = attemptMatch ? Number(attemptMatch[1]) : undefined;
+      const trimmed = truncate(rawMsg, ctx.textLimit);
+      events.push(
+        mkEvent({
+          kind: 'error',
+          message: trimmed.text,
+          truncated: trimmed.truncated,
+          retryAttempt,
+          source: { provider, rawType: 'error_step' },
+        }) as ErrorEvent,
+      );
       return events;
     }
 
@@ -295,6 +347,26 @@ export class AgyAdapter implements TraceAdapter<AgyState> {
       );
     }
 
+    if (
+      o.status === STATUS_ERROR ||
+      o.status === STATUS_INVALID ||
+      (typeof o.errorText === 'string' && o.errorText.trim())
+    ) {
+      const msg =
+        typeof o.errorText === 'string' && o.errorText.trim()
+          ? o.errorText
+          : 'Generation step failed';
+      const trimmed = truncate(msg, ctx.textLimit);
+      events.push(
+        mkReqEvent({
+          kind: 'error',
+          message: trimmed.text,
+          truncated: trimmed.truncated,
+          source: { provider, rawType: 'generation_error' },
+        }) as ErrorEvent,
+      );
+    }
+
     void doneMs;
     return events;
   }
@@ -310,16 +382,24 @@ export class AgyAdapter implements TraceAdapter<AgyState> {
     const callId = typeof o.callId === 'string' ? o.callId : '';
     const args = o.argsJson ?? o.args;
     const meta = o.resultMeta as Record<string, string> | undefined;
-    const toolName = typeof meta?.toolName === 'string' && meta.toolName
-      ? meta.toolName
-      : typeof args?.toolName === 'string' && args.toolName
-        ? args.toolName
-        : undefined;
+    const toolName =
+      typeof o.toolName === 'string' && o.toolName
+        ? o.toolName
+        : typeof meta?.toolName === 'string' && meta.toolName
+          ? meta.toolName
+          : typeof args?.toolName === 'string' && args.toolName
+            ? args.toolName
+            : undefined;
     const { category, mcpServer } = toolName ? classifyTool(toolName) : { category: 'other' as const, mcpServer: undefined };
 
     const terminal = o.terminal as { cmd?: string; cwd?: string; exit?: number; stdout?: string } | undefined;
-    const isError = o.status !== undefined && o.status !== STATUS_DONE;
     const errorText = typeof o.errorText === 'string' ? o.errorText : undefined;
+    const isCancelled = o.status === STATUS_CANCELLED;
+    const isError =
+      o.status === STATUS_ERROR ||
+      o.status === STATUS_INVALID ||
+      isCancelled ||
+      Boolean(errorText);
 
     // Output preference: explicit result text, then terminal stdout, then error.
     let output = typeof o.resultText === 'string' ? o.resultText : '';
@@ -345,6 +425,7 @@ export class AgyAdapter implements TraceAdapter<AgyState> {
         callId,
         toolName,
         isError,
+        interrupted: isCancelled ? true : undefined,
         resultKind,
         output: trimmed.text,
         stdout,
@@ -365,7 +446,7 @@ export class AgyAdapter implements TraceAdapter<AgyState> {
   }
 
   finalize(state: AgyState, ctx: ParseCtx): TraceEvent[] {
-    if (!state.meta.title && state.firstUserTitle) state.meta.title = state.firstUserTitle;
+    if (!state.meta.title) state.meta.title = state.firstUserTitle ?? state.subagentTitle;
     if (state.requestIndex < 0) {
       state.meta.warnings.push('no agy generation steps found');
     }
