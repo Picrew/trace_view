@@ -21,6 +21,24 @@ import {
   truncate,
 } from '../util.js';
 
+/** Only inspect the execution envelope. The command's own stdout is arbitrary text. */
+function executionExitCode(output: string): number | undefined {
+  const header = output.split(/^Output:[ \t]*\r?$/m, 1)[0];
+  const match = /^(?:Process|Script) exited with code (-?\d+)\s*$/mi.exec(header);
+  if (match) return Number(match[1]);
+  // Older shell tools return an encoded {output, metadata: {exit_code}} object.
+  if (output.startsWith('{')) {
+    try {
+      const result = JSON.parse(output);
+      const code = result.metadata?.exit_code ?? result.exit_code;
+      if (Number.isInteger(code)) return code as number;
+    } catch {
+      // Plain output can also begin with a brace.
+    }
+  }
+  return undefined;
+}
+
 interface PendingCall {
   eventId: string;
   toolName: string;
@@ -390,7 +408,7 @@ export class CodexAdapter implements TraceAdapter<CodexState> {
       case 'custom_tool_call': {
         const toolName = String(p.name ?? 'unknown');
         const { category, mcpServer } = classifyTool(toolName);
-        const rawInput = typeof p.input === 'string' ? p.input : p.input;
+        const rawInput = p.input;
         const summary =
           typeof rawInput === 'string' ? extractExecCommand(rawInput) : toolSummary(toolName, rawInput);
         const callId = String(p.call_id ?? `missing-${state.seq}`);
@@ -490,7 +508,13 @@ export class CodexAdapter implements TraceAdapter<CodexState> {
         } else {
           outputText = typeof p.output === 'string' ? p.output : JSON.stringify(p.output ?? '');
         }
-        const isError = outputText.startsWith('error:') || outputText.toLowerCase().includes('"error"');
+        const command = pending && classifyTool(pending.toolName).category === 'bash';
+        const exitCode = command ? executionExitCode(outputText) : undefined;
+        const failed = p.is_error === true || p.status === 'failed' || /^error:/i.test(outputText);
+        const completed = p.status === 'completed' || /^Script completed(?:\r?\n|$)/.test(outputText);
+        let isError = exitCode === undefined ? undefined : exitCode !== 0;
+        if (failed) isError = true;
+        else if (completed) isError ??= false;
         const t = truncate(outputText, ctx.outputLimit);
         events.push(
           mkEvent({
@@ -498,8 +522,9 @@ export class CodexAdapter implements TraceAdapter<CodexState> {
             kind: 'tool_result',
             callId,
             toolName: pending?.toolName,
-            isError: isError || undefined,
-            resultKind: pending?.toolName === 'shell' || pending?.toolName === 'exec' ? 'bash' : 'text',
+            isError,
+            exitCode,
+            resultKind: command ? 'bash' : 'text',
             output: t.text,
             truncated: t.truncated || undefined,
             durationMs,

@@ -85,15 +85,14 @@ function installFetchMock() {
         lastScan: Date.now(),
       });
     }
-    if (u === `/api/runs/${handle.parsed.run.id}`) {
+    if (u === `/api/runs/${handle.parsed.run.id}/snapshot`) {
       return json({
+        revision: handle.revision,
+        events: handle.parsed.events.map(stripForTransport),
         run: { ...handle.parsed.run, live: false },
         spans: handle.parsed.spans,
         fileChanges: handle.parsed.fileChanges,
       });
-    }
-    if (u === `/api/runs/${handle.parsed.run.id}/events`) {
-      return json({ events: handle.parsed.events.map(stripForTransport) });
     }
     const rawMatch = `/api/runs/${handle.parsed.run.id}/raw/`;
     if (u.startsWith(rawMatch)) {
@@ -103,7 +102,7 @@ function installFetchMock() {
     }
     if (u.includes('/search?')) {
       const q = decodeURIComponent(new URL(`http://x${u}`).searchParams.get('q') ?? '');
-      return json({ query: q, matches: searchEvents(handle.parsed.events, q) });
+      return json({ query: q, through: handle.parsed.events.at(-1)?.seq, matches: searchEvents(handle.parsed.events, q) });
     }
     return json({ error: 'not found' }, 404);
   };

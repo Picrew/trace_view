@@ -1,7 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { open } from 'node:fs/promises';
 import { Buffer } from 'node:buffer';
-import type { TraceEvent } from '../core/schema.js';
+import type { EventLoc, TraceEvent } from '../core/schema.js';
 import type { ParseHandle } from '../core/run-builder.js';
 import { isZstdPath, readJsonlLines } from '../core/reader.js';
 
@@ -30,6 +30,11 @@ function shrinkValue(value: unknown, maxChars: number): unknown {
     return out;
   }
   return value;
+}
+
+/** Initial load and SSE resets share one consistent run snapshot. */
+export function runSnapshot({ revision, parsed }: ParseHandle) {
+  return { ...parsed, revision, events: parsed.events.map(stripForTransport) };
 }
 
 export interface SearchMatch {
@@ -102,32 +107,6 @@ function toSearchMatch(e: TraceEvent, hit: { idx: number; text: string; len: num
   };
 }
 
-/** Flatten all string leaves in a parsed JSON record for raw-source full-text search. */
-function collectRawStrings(val: unknown, out: string[]): void {
-  if (typeof val === 'string') {
-    if (val) out.push(val);
-    return;
-  }
-  if (Array.isArray(val)) {
-    for (const item of val) collectRawStrings(item, out);
-    return;
-  }
-  if (val && typeof val === 'object') {
-    for (const v of Object.values(val as Record<string, unknown>)) collectRawStrings(v, out);
-  }
-}
-
-function rawLineSearchText(rawLine: string): string {
-  try {
-    const parsed = JSON.parse(rawLine);
-    const parts: string[] = [];
-    collectRawStrings(parsed, parts);
-    return parts.join('\n');
-  } catch {
-    return rawLine;
-  }
-}
-
 /** Full-text search across everything we keep in memory for the run. */
 export function searchEvents(events: TraceEvent[], query: string, limit = 200): SearchMatch[] {
   const q = query.toLowerCase();
@@ -143,98 +122,97 @@ export function searchEvents(events: TraceEvent[], query: string, limit = 200): 
   return matches;
 }
 
-/**
- * Full-content run search: searches in-memory event text/arguments first, then
- * inspects the full source line for any truncated event (`e.truncated === true`)
- * that missed in the preview window. Uses a single stream pass for `.zst` and a
- * single file handle for plain files.
+/** Offsets are monotonic. Keep one open file or one decompression stream. */
+function sourceReader(handle: ParseHandle) {
+  let file: Awaited<ReturnType<typeof open>> | undefined;
+  const archive = isZstdPath(handle.filePath) ? readJsonlLines(handle.filePath) : undefined;
+  const virtual = handle.virtualRaw;
+  return {
+    async read({ offset, length }: EventLoc): Promise<string> {
+      if (virtual) return virtual.toString('utf8', offset, offset + length);
+      if (archive) {
+        let line = await archive.next();
+        while (!line.done && line.value.offset < offset) line = await archive.next();
+        if (line.done || line.value.offset !== offset) throw new Error('Trace changed during search');
+        return line.value.text;
+      }
+      file ??= await open(handle.filePath, 'r');
+      const buf = Buffer.alloc(length);
+      const { bytesRead } = await file.read(buf, 0, length, offset);
+      return buf.toString('utf8', 0, bytesRead);
+    },
+    async close() {
+      await file?.close();
+      await archive?.return(undefined);
+    },
+  };
+}
+
+/** Reuse the provider's own text extraction without mutating the live parser.
+ * Match by kind and position within a line: derived turn boundaries may differ
+ * when replaying a record in isolation, but content blocks retain their order.
  */
-export async function searchRun(handle: ParseHandle, query: string, limit = 200): Promise<SearchResult> {
+function fullLineEvents(handle: ParseHandle, raw: string, events: TraceEvent[], index: number) {
+  const loc = events[index].loc!;
+  const { adapter } = handle;
+  const originals = adapter.parseLine(JSON.parse(raw), loc, adapter.createState(), {
+    outputLimit: Infinity, textLimit: Infinity,
+  });
+  const key = (e: TraceEvent) => e.kind === 'synthetic_message' ? 'user_message' : e.kind;
+  const groups = new Map<string, TraceEvent[]>();
+  for (const event of originals.reverse()) {
+    const kind = key(event);
+    const group = groups.get(kind) ?? [];
+    group.push(event);
+    groups.set(kind, group);
+  }
+
+  // Match all siblings once, including untruncated ones and earlier pages.
+  while (index > 0 && events[index - 1].loc?.offset === loc.offset) index--;
+  const bySeq = new Map<number, TraceEvent>();
+  while (events[index]?.loc?.offset === loc.offset) {
+    const event = events[index++];
+    const original = groups.get(key(event))?.pop();
+    if (original) bySeq.set(event.seq, original);
+  }
+  return bySeq;
+}
+
+/** Search in event order, dropping each source line before advancing to the next. */
+export async function searchRun(handle: ParseHandle, query: string, limit = 200, after = -1): Promise<SearchResult> {
   const q = query.toLowerCase();
-  if (!q) return { matches: [], truncated: false };
+  const matches: SearchMatch[] = [];
+  if (!q) return { matches, truncated: false };
   const qNorm = q.replace(/\s+/g, ' ');
+  const reader = sourceReader(handle);
   const events = handle.parsed.events;
-  const hitBySeq = new Map<number, SearchMatch>();
-  const rawCandidates: TraceEvent[] = [];
-
-  for (const e of events) {
-    const hit = findInText(eventHaystack(e), q, qNorm);
-    if (hit) {
-      hitBySeq.set(e.seq, toSearchMatch(e, hit));
-    } else if ((e as { truncated?: boolean }).truncated === true && e.loc && e.loc.length > 0) {
-      rawCandidates.push(e);
-    }
-  }
-
-  if (rawCandidates.length > 0) {
-    const inspectRaw = (e: TraceEvent, rawText: string) => {
-      const searchText = rawLineSearchText(rawText);
-      const hit = findInText(searchText, q, qNorm);
-      if (hit) hitBySeq.set(e.seq, toSearchMatch(e, hit, true));
-    };
-
-    if (handle.virtualRaw !== undefined) {
-      const buf = Buffer.from(handle.virtualRaw, 'utf8');
-      for (const e of rawCandidates) {
-        const loc = e.loc!;
-        const rawText = buf.subarray(loc.offset, loc.offset + loc.length).toString('utf8');
-        inspectRaw(e, rawText);
-      }
-    } else if (isZstdPath(handle.filePath)) {
-      const byOffset = new Map<number, TraceEvent[]>();
-      for (const e of rawCandidates) {
-        const list = byOffset.get(e.loc!.offset);
-        if (list) list.push(e);
-        else byOffset.set(e.loc!.offset, [e]);
-      }
-      try {
-        for await (const line of readJsonlLines(handle.filePath)) {
-          const group = byOffset.get(line.offset);
-          if (!group) continue;
-          for (const e of group) inspectRaw(e, line.text);
-          byOffset.delete(line.offset);
-          if (byOffset.size === 0) break;
+  const end = events.length;
+  let rawOffset = -1;
+  let full: ReturnType<typeof fullLineEvents> | undefined;
+  try {
+    const start = after < 0 ? 0 : events.findLastIndex(e => e.seq <= after) + 1;
+    for (let i = start; i < end; i++) {
+      const event = events[i];
+      let hit = findInText(eventHaystack(event), q, qNorm);
+      let matchedInRaw: boolean | undefined;
+      if (!hit && 'truncated' in event && event.truncated && event.loc) {
+        const { offset } = event.loc;
+        if (offset !== rawOffset) {
+          full = fullLineEvents(handle, await reader.read(event.loc), events, i);
+          rawOffset = offset;
         }
-      } catch {
-        /* best-effort on unreadable archive */
+        const original = full?.get(event.seq);
+        if (original) hit = findInText(eventHaystack(original), q, qNorm);
+        matchedInRaw = true;
       }
-    } else {
-      let fh: Awaited<ReturnType<typeof open>> | null = null;
-      try {
-        fh = await open(handle.filePath, 'r');
-        // Cache decoded line text by offset when multiple events share one source line.
-        const lineCache = new Map<number, string>();
-        for (const e of rawCandidates) {
-          const loc = e.loc!;
-          let rawText = lineCache.get(loc.offset);
-          if (rawText === undefined) {
-            const buf = Buffer.alloc(loc.length);
-            const { bytesRead } = await fh.read(buf, 0, loc.length, loc.offset);
-            rawText = buf.subarray(0, bytesRead).toString('utf8');
-            lineCache.set(loc.offset, rawText);
-          }
-          inspectRaw(e, rawText);
-        }
-      } catch {
-        /* best-effort on vanished file */
-      } finally {
-        await fh?.close();
-      }
+      if (!hit) continue;
+      if (matches.length === limit) return { matches, truncated: true };
+      matches.push(toSearchMatch(event, hit, matchedInRaw));
     }
+    return { matches, truncated: false };
+  } finally {
+    await reader.close();
   }
-
-  const ordered: SearchMatch[] = [];
-  let truncated = false;
-  for (const e of events) {
-    const m = hitBySeq.get(e.seq);
-    if (!m) continue;
-    if (ordered.length >= limit) {
-      truncated = true;
-      break;
-    }
-    ordered.push(m);
-  }
-  return { matches: ordered, truncated };
 }
 
 function makeSnippet(text: string, idx: number, matchLen: number): string {

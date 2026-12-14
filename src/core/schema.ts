@@ -14,7 +14,7 @@
 export type TraceProvider = 'claude-code' | 'codex' | 'opencode' | 'pi' | 'agy' | 'generic';
 
 /** Bump when parser output semantics change in a way consumers must know about. */
-export const PARSER_VERSION = 4;
+export const PARSER_VERSION = 5;
 
 export type ToolCategory =
   | 'bash'

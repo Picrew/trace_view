@@ -2,7 +2,7 @@
 /**
  * Live-tail client test: a live run auto-connects to the SSE stream; a
  * simulated batch must append events and refresh run metadata without a
- * reload, and a reset must refetch everything.
+ * reload, and a reset must replace pending batches.
  */
 import { describe, expect, it, beforeAll, afterAll } from 'vitest';
 import React, { act } from 'react';
@@ -10,6 +10,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseTraceFile } from '../src/core/run-builder.js';
+import { mergeBatches } from '../web/src/api.js';
 import { stripForTransport } from '../src/server/api.js';
 import type { TraceEvent } from '../src/core/schema.js';
 
@@ -65,7 +66,8 @@ describe('live tail (SSE client)', () => {
   const originalFetch = globalThis.fetch;
   const originalES = (globalThis as any).EventSource;
   let handle: Awaited<ReturnType<typeof parseTraceFile>>;
-  let fetchCount = { run: 0, events: 0, library: 0 };
+  let snapshots = 0;
+  const searchCursors: number[] = [];
 
   beforeAll(async () => {
     handle = await parseTraceFile(path.join(__dirname, 'fixtures', 'claude-basic.jsonl'));
@@ -75,20 +77,24 @@ describe('live tail (SSE client)', () => {
       const u = decodeURIComponent(String(url));
       const json = (d: unknown, s = 200) => new Response(JSON.stringify(d), { status: s });
       if (u === '/api/library') {
-        fetchCount.library++;
         return json({
           sessions: [{ ...liveRun, title: liveRun.title, project: 'proj', filePath: 'x', fileName: 'f', live: true }],
           dirs: { claudeDir: '', codexDir: '', archivedCodexDir: '', extraDirs: [] },
           lastScan: 0,
         });
       }
-      if (u === `/api/runs/${liveRun.id}`) {
-        fetchCount.run++;
-        return json({ run: liveRun, spans: handle.parsed.spans, fileChanges: handle.parsed.fileChanges });
+      if (u === `/api/runs/${liveRun.id}/snapshot`) {
+        snapshots++;
+        return json({ ...handle.parsed, run: liveRun, revision: handle.revision, events: handle.parsed.events.map(stripForTransport) });
       }
-      if (u === `/api/runs/${liveRun.id}/events`) {
-        fetchCount.events++;
-        return json({ events: handle.parsed.events.map(stripForTransport) });
+      if (u.includes('/search?')) {
+        const after = Number(new URL(u, 'http://localhost').searchParams.get('after'));
+        searchCursors.push(after);
+        const seq = after < 0 ? 1 : 2;
+        return json({
+          through: seq, truncated: false,
+          matches: [{ eventId: 'e' + seq, seq, kind: 'user_message', snippet: 'AFTER RESET' }],
+        });
       }
       return json({ error: 'nf' }, 404);
     };
@@ -116,12 +122,12 @@ describe('live tail (SSE client)', () => {
     await waitFor(() => MockEventSource.instances.length > 0);
     const es = MockEventSource.instances[0];
     expect(es.url).toContain(`/api/runs/${encodeURIComponent(handle.parsed.run.id)}/stream`);
-    expect(es.url).toContain('cursor=');
+    expect(es.url).toContain('revision=' + handle.revision);
     expect(es.closed).toBe(false);
   });
 
   it('appends streamed events without a reload', async () => {
-    const before = fetchCount.events;
+    const before = snapshots;
     const newEvent: TraceEvent = {
       id: 'e999',
       seq: 999,
@@ -142,14 +148,51 @@ describe('live tail (SSE client)', () => {
     });
     await waitFor(() => container.textContent!.includes('STREAMED PROBE MESSAGE'));
     // No refetch of the events list happened — append-only.
-    expect(fetchCount.events).toBe(before);
+    expect(snapshots).toBe(before);
   });
 
-  it('handles reset by refetching the full run', async () => {
-    const before = fetchCount.run;
+  it('applies later patches to a request created in the same render window', () => {
+    const snapshot = { ...handle.parsed, revision: 'initial', events: [] };
+    const request = handle.parsed.events.find(e => e.kind === 'turn_boundary')!;
+    const frame = { ...handle.parsed, type: 'batch' as const };
+    const merged = mergeBatches(snapshot, [
+      { ...frame, events: [request] },
+      { ...frame, events: [], updatedEvents: [{ ...request, durationMs: 500 }] },
+      { ...frame, events: [], updatedEvents: [{ ...request, durationMs: 900 }] },
+    ]);
+    expect(merged.events).toMatchObject([{ id: request.id, durationMs: 900 }]);
+    expect(snapshot.events).toEqual([]);
+  });
+
+  it('drops pre-reset batches and still displays the next append', async () => {
+    const es = MockEventSource.instances[0];
+    const meta = { run: { ...handle.parsed.run, live: true }, spans: [], fileChanges: [] };
+    const event = { kind: 'user_message', agentId: 'main', source: { provider: 'claude-code' } };
     await act(async () => {
-      MockEventSource.instances[0].emit({ type: 'reset' });
+      es.emit({ ...meta, type: 'batch', events: [{ ...event, id: 'e1000', seq: 1000, text: 'STALE' }] });
+      es.emit({ ...meta, type: 'reset', revision: 'new', events: [{ ...event, id: 'e0', seq: 0, text: 'REPLACED' }] });
+      es.emit({ ...meta, type: 'batch', events: [{ ...event, id: 'e1', seq: 1, text: 'AFTER RESET' }] });
     });
-    await waitFor(() => fetchCount.run > before);
+    await waitFor(() => container.textContent!.includes('AFTER RESET'));
+    expect(container.textContent).toContain('REPLACED');
+    expect(container.textContent).not.toContain('STALE');
+    expect(snapshots).toBe(1);
+  });
+  it('extends a live search from the last scanned event and keeps the selected match', async () => {
+    const input = container.querySelector<HTMLInputElement>('.search-box input')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'AFTER');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const count = () => container.querySelector('.search-nav-count')?.textContent;
+    await waitFor(() => count() === '1/1');
+    await act(async () => {
+      MockEventSource.instances[0].emit({
+        type: 'batch', run: { ...handle.parsed.run, live: true }, spans: [], fileChanges: [],
+        events: [{ id: 'e2', seq: 2, kind: 'user_message', text: 'AFTER AGAIN', agentId: 'main', source: { provider: 'claude-code' } }],
+      });
+    });
+    await waitFor(() => count() === '1/2');
+    expect(searchCursors).toEqual([-1, 1]);
   });
 });

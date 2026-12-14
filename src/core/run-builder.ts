@@ -1,6 +1,7 @@
-import { stat } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { Buffer } from 'node:buffer';
+import { sourceStamp, type SourceStamp } from './source-stamp.js';
 import type {
   FileChangeSummary,
   ParsedRun,
@@ -20,16 +21,19 @@ import {
   isZstdPath,
   readHeadLines,
   readJsonlLines,
+  readOverlap,
   readSlice,
   readTailLines,
   zstdContentSize,
 } from './reader.js';
 import { looksLikeOpencodeSession, projectOpencodeSession } from './opencode-projector.js';
-import { looksLikeAgyConversation, projectAgyConversation, statAgyDb } from './agy-projector.js';
+import { looksLikeAgyConversation, projectAgyConversation } from './agy-projector.js';
 import { emptyStats, oneLine, parseTimestampMs, runIdFor } from './util.js';
 
 /** Full parse result plus state kept alive for live tailing. */
 export interface ParseHandle {
+  /** Identity of this snapshot, including metadata-only updates. */
+  revision: string;
   parsed: ParsedRun;
   adapter: TraceAdapter<any>;
   state: ParserStateBase;
@@ -37,37 +41,28 @@ export interface ParseHandle {
   filePath: string;
   /** Byte offset just past the last parsed line. */
   byteOffset: number;
-  /** Physical on-disk stat (db + active WAL for agy; file stat for all others) for cache freshness. */
-  diskStamp: { size: number; mtimeMs: number };
+  diskStamp: SourceStamp;
+  /** Last committed bytes of appendable JSONL files. */
+  overlap: Buffer;
   parsedAtMs: number;
   /** OpenCode / Antigravity: the full virtual JSONL text; raw-JSON slices read from here. */
-  virtualRaw?: string;
+  virtualRaw?: Buffer;
 }
 
 const LIVE_WINDOW_MS = 5 * 60 * 1000;
 
 export async function parseTraceFile(
   filePath: string,
-  opts: { provider?: TraceProvider; fileSizeBytes?: number; mtimeMs?: number } = {},
+  opts: { provider?: TraceProvider; stamp?: SourceStamp } = {},
 ): Promise<ParseHandle> {
   const isOpencode =
     opts.provider === 'opencode' || (opts.provider === undefined && looksLikeOpencodeSession(filePath));
   const isAgy =
     opts.provider === 'agy' || (opts.provider === undefined && looksLikeAgyConversation(filePath));
-  const st =
-    opts.fileSizeBytes !== undefined && opts.mtimeMs !== undefined
-      ? { size: opts.fileSizeBytes, mtimeMs: opts.mtimeMs }
-      : isAgy
-        ? ((await statAgyDb(filePath)) ?? (await stat(filePath)))
-        : await stat(filePath);
-  const head = isOpencode || isAgy ? [] : await readHeadLines(filePath, 128 * 1024);
-  const adapter = opts.provider
-    ? getAdapter(opts.provider)
-    : isOpencode
-      ? getAdapter('opencode')
-      : isAgy
-        ? getAdapter('agy')
-        : detectAdapter(head);
+  const provider = isOpencode ? 'opencode' : isAgy ? 'agy' : opts.provider;
+  const st = opts.stamp ?? await sourceStamp(filePath, provider);
+  if (!st) throw new Error('Trace file not found: ' + filePath);
+  const adapter = provider ? getAdapter(provider) : detectAdapter(await readHeadLines(filePath, 128 * 1024));
   const opencodeProjection = isOpencode ? await projectOpencodeSession(filePath) : null;
   const agyProjection = isAgy ? await projectAgyConversation(filePath) : null;
   const projection = opencodeProjection
@@ -94,7 +89,7 @@ export async function parseTraceFile(
   const events: TraceEvent[] = [];
 
   let byteOffset = 0;
-  let virtualRaw: string | undefined;
+  let virtualRaw: Buffer | undefined;
   if (projection) {
     if (projection.skippedMessages > 0) {
       state.meta.warnings.push(`${projection.skippedMessages} message(s) could not be loaded`);
@@ -110,9 +105,8 @@ export async function parseTraceFile(
       }
       events.push(...adapter.parseLine(obj, { offset: line.offset, length: line.length }, state, ctx));
     }
-    virtualRaw = projection.text;
-    // Watch bookkeeping (truncation detection, live flag) refers to the
-    // session metadata FILE, not the virtual stream.
+    virtualRaw = Buffer.from(projection.text, 'utf8');
+    // Projection offsets are virtual. Disk freshness uses all source files.
     byteOffset = st.size;
   } else {
     for await (const line of readJsonlLines(filePath)) {
@@ -170,13 +164,15 @@ export async function parseTraceFile(
   });
 
   return {
+    revision: randomUUID(),
     parsed,
     adapter,
     state,
     ctx,
     filePath,
     byteOffset,
-    diskStamp: { size: st.size, mtimeMs: st.mtimeMs },
+    diskStamp: st,
+    overlap: projection || isZstdPath(filePath) ? Buffer.alloc(0) : await readOverlap(filePath, byteOffset),
     parsedAtMs: Date.now(),
     virtualRaw,
   };
@@ -270,6 +266,7 @@ export function buildDerived(input: {
       }
       case 'tool_result':
         stats.toolResults++;
+        if (e.isError) stats.errors++;
         break;
       case 'error':
         stats.errors++;
@@ -412,23 +409,19 @@ export async function summarizeTraceFile(
   filePath: string,
   provider?: TraceProvider,
   opts: {
+    stamp?: SourceStamp;
     /** Resolves a provider session id to its official UI title (Codex: session_index thread_name). */
     titleResolver?: (provider: TraceProvider, sessionId: string) => Promise<string | undefined>;
   } = {},
 ): Promise<SessionSummary | null> {
   if (provider === 'opencode' || (provider === undefined && looksLikeOpencodeSession(filePath))) {
-    return summarizeOpencodeSession(filePath);
+    return summarizeOpencodeSession(filePath, opts.stamp ?? await sourceStamp(filePath, 'opencode'));
   }
   if (provider === 'agy' || (provider === undefined && looksLikeAgyConversation(filePath))) {
-    return summarizeAgyConversation(filePath);
+    return summarizeAgyConversation(filePath, opts.stamp ?? await sourceStamp(filePath, 'agy'));
   }
-  let st;
-  try {
-    st = await stat(filePath);
-  } catch {
-    return null;
-  }
-  if (!st.isFile()) return null;
+  const st = opts.stamp ?? await sourceStamp(filePath);
+  if (!st) return null;
 
   let head: unknown[];
   try {
@@ -561,14 +554,8 @@ export async function summarizeTraceFile(
 }
 
 /** OpenCode sessions are multi-file — summarize from a full projection. */
-async function summarizeOpencodeSession(filePath: string): Promise<SessionSummary | null> {
-  let st;
-  try {
-    st = await stat(filePath);
-  } catch {
-    return null;
-  }
-  if (!st.isFile()) return null;
+async function summarizeOpencodeSession(filePath: string, st: SourceStamp | null): Promise<SessionSummary | null> {
+  if (!st) return null;
   let projection;
   try {
     projection = await projectOpencodeSession(filePath);
@@ -615,8 +602,7 @@ async function summarizeOpencodeSession(filePath: string): Promise<SessionSummar
 }
 
 /** Antigravity conversations are single SQLite DBs — summarize from a full projection. */
-async function summarizeAgyConversation(filePath: string): Promise<SessionSummary | null> {
-  const st = await statAgyDb(filePath);
+async function summarizeAgyConversation(filePath: string, st: SourceStamp | null): Promise<SessionSummary | null> {
   if (!st) return null;
   let projection;
   try {
@@ -710,8 +696,7 @@ export async function readEventRaw(handle: ParseHandle, event: TraceEvent): Prom
   let raw: string;
   if (handle.virtualRaw !== undefined) {
     // OpenCode: loc points into the projected virtual JSONL stream.
-    const buf = Buffer.from(handle.virtualRaw, 'utf8');
-    raw = buf.subarray(event.loc.offset, event.loc.offset + event.loc.length).toString('utf8');
+    raw = handle.virtualRaw.subarray(event.loc.offset, event.loc.offset + event.loc.length).toString('utf8');
   } else {
     raw = await readSlice(handle.filePath, event.loc.offset, event.loc.length);
   }
