@@ -297,6 +297,28 @@ interface AgyMetaRow {
   source?: number | null;
 }
 
+function loadSqlite(): typeof import('node:sqlite') | null {
+  try {
+    // Node ≥ 22.3 / SEA: process.getBuiltinModule works identically in ESM,
+    // CJS, and esbuild SEA bundles (where import.meta.url is undefined).
+    const getBuiltin = (process as unknown as { getBuiltinModule?: (id: string) => unknown })
+      .getBuiltinModule;
+    const mod = getBuiltin?.('node:sqlite') as typeof import('node:sqlite') | undefined;
+    if (mod?.DatabaseSync) return mod;
+  } catch {
+    /* fall through to createRequire */
+  }
+  try {
+    const base =
+      (typeof import.meta?.url === 'string' && import.meta.url) ||
+      pathToFileURL(process.execPath).href;
+    const req = createRequire(base);
+    return req('node:sqlite') as typeof import('node:sqlite');
+  } catch {
+    return null;
+  }
+}
+
 function openAgyDb(filePath: string): {
   querySteps: () => AgyStepRow[];
   queryGen: (sql: string) => { idx: number; data: Uint8Array }[];
@@ -305,9 +327,9 @@ function openAgyDb(filePath: string): {
   close(): void;
 } | null {
   try {
-    // createRequire works in ESM (tsx/dev) and the CJS SEA bundle alike.
-    const require = createRequire(import.meta.url);
-    const { DatabaseSync } = require('node:sqlite') as typeof import('node:sqlite');
+    const sqlite = loadSqlite();
+    if (!sqlite?.DatabaseSync) return null;
+    const { DatabaseSync } = sqlite;
     // Use immutable=1 when no non-empty WAL exists so opening a WAL-mode DB
     // never creates -wal/-shm sidecar files on disk; when a live WAL has
     // uncheckpointed frames, open normally read-only so SQLite reads them.

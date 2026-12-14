@@ -15,6 +15,7 @@ All notable changes to Trace Review. 每个版本的完整发布说明见 [`docs
 - **桌面端 WAL 实时感知与无痕只读**：活跃会话写入 `<id>.db-wal` 时，`statAgyDb` 与 `RunWatcher` 同步感知大小和更新时间，且忽略 0 字节空闲 `-wal` 避免旧会话被顶到最前；空闲库改用 `immutable=1` 打开，不再留下 `-wal`/`-shm` 侧车文件。
 - **子代理 ID 碰撞与项目名 UUID**：改从 `trajectory_meta.cascade_id` 取会话真实 ID，避免子代理与父会话互相覆盖；忽略桌面端 `trajectory_metadata_blob.18` 里的 UUID `project_id`，改取 `cwd` 目录名。
 - **错误详情乱码与状态误判**：将 `step_payload.31` 与 `error_details` 按 protobuf 子消息解码，去掉前缀乱码；`status=5`（压缩清空）和 `status=1/2`（运行中）不再误标为错误。
+- **macOS SEA 打包无法加载 `node:sqlite`**：esbuild CJS 打包产物中 `import.meta.url` 为 `undefined`，此前会导致独立 `.app` 静默跳过 Antigravity SQLite 库。现改为优先通过 `process.getBuiltinModule('node:sqlite')` 加载。
 
 [详情 →](docs/releases/v0.0.19.md)
 
