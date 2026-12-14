@@ -4,6 +4,27 @@ All notable changes to Trace Review. 每个版本的完整发布说明见 [`docs
 
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/);`0.0.x` 阶段属于早期开发,接口与存储格式可能变动。
 
+## [0.0.19] — 2026-12-14
+
+### Added
+- **Antigravity 桌面客户端与 CLI 双目录合并扫描**：除了 `~/.gemini/antigravity-cli/conversations`，现在默认同时扫描桌面客户端目录 `~/.gemini/antigravity/conversations` 并按文件名去重。`--agy-dir` 改为可重复参数，手动导入也支持 `.db` 文件。
+- **官方会话标题与来源标注**：从同级 `annotations/<cascadeId>.pbtxt` 读取重命名后的官方标题，与 Antigravity 客户端侧栏保持一致，并在 Run header 标注 `Antigravity App` / `Antigravity CLI` 及子代理父级关系。
+- **桌面端错误步骤与工具补齐**：解析 `step_type=17`（API 重试与终止错误）为 `error` 事件；`webview_browser` 归入 Web 轨道，`invoke_subagent`/`send_message`/`update_focus` 归入 Agent 轨道；`write_file`/`edit_file`/`read_file`/`run_command` 优先展示路径与命令摘要。
+
+### Fixed
+- **桌面端 WAL 实时感知与无痕只读**：活跃会话写入 `<id>.db-wal` 时，`statAgyDb` 与 `RunWatcher` 同步感知大小和更新时间，且忽略 0 字节空闲 `-wal` 避免旧会话被顶到最前；空闲库改用 `immutable=1` 打开，不再留下 `-wal`/`-shm` 侧车文件。
+- **子代理 ID 碰撞与项目名 UUID**：改从 `trajectory_meta.cascade_id` 取会话真实 ID，避免子代理与父会话互相覆盖；忽略桌面端 `trajectory_metadata_blob.18` 里的 UUID `project_id`，改取 `cwd` 目录名。
+- **错误详情乱码与状态误判**：将 `step_payload.31` 与 `error_details` 按 protobuf 子消息解码，去掉前缀乱码；`status=5`（压缩清空）和 `status=1/2`（运行中）不再误标为错误。
+
+[详情 →](docs/releases/v0.0.19.md)
+
+## [0.0.18] — 2026-12-07
+
+### Added
+- **Antigravity CLI (`agy`) provider**：逆向解析 `~/.gemini/antigravity-cli/conversations/<cascadeId>.db` 的 SQLite + protobuf 存储，经虚拟 JSONL 投影接入统一 schema，支持 Timeline、Search、Inspector 与 live tail。
+
+[详情 →](docs/releases/v0.0.18.md)
+
 ## [0.0.17] — 2026-11-17
 
 ### Added

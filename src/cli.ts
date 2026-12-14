@@ -13,12 +13,12 @@ interface CliArgs {
   codexDir?: string;
   opencodeDir?: string;
   piDir?: string;
-  agyDir?: string;
+  agyDirs: string[];
   extraDirs: string[];
 }
 
 function parseArgs(argv: string[]): CliArgs {
-  const args: CliArgs = { noOpen: false, extraDirs: [] };
+  const args: CliArgs = { noOpen: false, agyDirs: [], extraDirs: [] };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     switch (a) {
@@ -42,7 +42,7 @@ function parseArgs(argv: string[]): CliArgs {
         args.piDir = argv[++i];
         break;
       case '--agy-dir':
-        args.agyDir = argv[++i];
+        args.agyDirs.push(argv[++i]);
         break;
       case '--dir':
         args.extraDirs.push(argv[++i]);
@@ -61,8 +61,8 @@ Options:
   --codex-dir <path>    Codex sessions dir (default: ~/.codex/sessions)
   --opencode-dir <path> OpenCode storage dir (default: ~/.local/share/opencode/storage)
   --pi-dir <path>       pi sessions dir (default: ~/.pi/agent/sessions)
-  --agy-dir <path>      agy (Antigravity CLI) conversations dir
-                        (default: ~/.gemini/antigravity-cli/conversations)
+  --agy-dir <path>      Antigravity conversations dir (repeatable; defaults to
+                        ~/.gemini/antigravity/conversations + antigravity-cli)
   --dir <path>          Extra directory to scan for traces (repeatable)
   -h, --help            Show this help
 
@@ -114,18 +114,19 @@ async function main(): Promise<void> {
     codexDir: args.codexDir,
     opencodeDir: args.opencodeDir,
     piDir: args.piDir,
-    agyDir: args.agyDir,
+    agyDirs: args.agyDirs.length > 0 ? args.agyDirs : undefined,
     extraDirs: args.extraDirs,
   });
   const url = `http://127.0.0.1:${server.port}`;
+  const dirs = server.library.getDirs();
   console.log(`trace-review serving on ${url}`);
-  console.log(`  claude dir:   ${server.library.getDirs().claudeDir}`);
-  console.log(`  codex dir:    ${server.library.getDirs().codexDir}`);
-  console.log(`  opencode dir: ${server.library.getDirs().opencodeDir}`);
-  console.log(`  pi dir:       ${server.library.getDirs().piDir}`);
-  console.log(`  agy dir:      ${server.library.getDirs().agyDir}`);
-  if (server.library.getDirs().extraDirs.length > 0) {
-    console.log(`  extra dirs: ${server.library.getDirs().extraDirs.join(', ')}`);
+  console.log(`  claude dir:   ${dirs.claudeDir}`);
+  console.log(`  codex dir:    ${dirs.codexDir}`);
+  console.log(`  opencode dir: ${dirs.opencodeDir}`);
+  console.log(`  pi dir:       ${dirs.piDir}`);
+  console.log(`  agy dirs:     ${(dirs.agyDirs ?? (dirs.agyDir ? [dirs.agyDir] : [])).join(', ')}`);
+  if (dirs.extraDirs.length > 0) {
+    console.log(`  extra dirs: ${dirs.extraDirs.join(', ')}`);
   }
   console.log('  (scanning sessions in the background — press Ctrl+C to stop)');
   if (!args.noOpen) openBrowser(url);

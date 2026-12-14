@@ -25,7 +25,7 @@ import {
   zstdContentSize,
 } from './reader.js';
 import { looksLikeOpencodeSession, projectOpencodeSession } from './opencode-projector.js';
-import { looksLikeAgyConversation, projectAgyConversation } from './agy-projector.js';
+import { looksLikeAgyConversation, projectAgyConversation, statAgyDb } from './agy-projector.js';
 import { emptyStats, oneLine, parseTimestampMs, runIdFor } from './util.js';
 
 /** Full parse result plus state kept alive for live tailing. */
@@ -48,13 +48,16 @@ export async function parseTraceFile(
   filePath: string,
   opts: { provider?: TraceProvider; fileSizeBytes?: number; mtimeMs?: number } = {},
 ): Promise<ParseHandle> {
-  const st = opts.fileSizeBytes !== undefined && opts.mtimeMs !== undefined
-    ? { size: opts.fileSizeBytes, mtimeMs: opts.mtimeMs }
-    : await stat(filePath);
   const isOpencode =
     opts.provider === 'opencode' || (opts.provider === undefined && looksLikeOpencodeSession(filePath));
   const isAgy =
     opts.provider === 'agy' || (opts.provider === undefined && looksLikeAgyConversation(filePath));
+  const st =
+    opts.fileSizeBytes !== undefined && opts.mtimeMs !== undefined
+      ? { size: opts.fileSizeBytes, mtimeMs: opts.mtimeMs }
+      : isAgy
+        ? ((await statAgyDb(filePath)) ?? (await stat(filePath)))
+        : await stat(filePath);
   const head = isOpencode || isAgy ? [] : await readHeadLines(filePath, 128 * 1024);
   const adapter = opts.provider
     ? getAdapter(opts.provider)
@@ -560,15 +563,10 @@ async function summarizeOpencodeSession(filePath: string): Promise<SessionSummar
   };
 }
 
-/** agy conversations are single SQLite DBs — summarize from a full projection. */
+/** Antigravity conversations are single SQLite DBs — summarize from a full projection. */
 async function summarizeAgyConversation(filePath: string): Promise<SessionSummary | null> {
-  let st;
-  try {
-    st = await stat(filePath);
-  } catch {
-    return null;
-  }
-  if (!st.isFile()) return null;
+  const st = await statAgyDb(filePath);
+  if (!st) return null;
   let projection;
   try {
     projection = await projectAgyConversation(filePath);
@@ -593,6 +591,7 @@ async function summarizeAgyConversation(filePath: string): Promise<SessionSummar
       if (user?.text?.trim()) title = oneLine(user.text, 120);
     }
   }
+  adapter.finalize(state, ctx);
   const meta = state.meta;
   if (meta.startedAt === undefined && meta.endedAt === undefined && meta.models.size === 0) {
     return null; // empty/unusable conversation

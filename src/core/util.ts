@@ -32,11 +32,23 @@ export function classifyTool(toolName: string): { category: ToolCategory; mcpSer
     n === 'webfetch' ||
     n === 'web_search' ||
     n === 'fetch' ||
-    n === 'search_web' // agy
+    n === 'search_web' || // agy
+    n === 'webview_browser' // agy desktop browser subagent
   ) {
     return { category: 'web' };
   }
-  if (n === 'manage_task' || n === 'update_steps' || n === 'schedule') return { category: 'task' }; // agy
+  if (
+    n === 'manage_task' ||
+    n === 'update_steps' ||
+    n === 'schedule' ||
+    n === 'invoke_subagent' ||
+    n === 'define_subagent' ||
+    n === 'manage_subagents' ||
+    n === 'send_message' ||
+    n === 'update_focus'
+  ) {
+    return { category: 'task' }; // agy
+  }
   if (n.startsWith('mcp__')) {
     const parts = n.split('__'); // mcp__<server>__<tool>
     return { category: 'mcp', mcpServer: parts[1] ?? n.slice(5) };
@@ -62,8 +74,33 @@ export function toolSummary(toolName: string, input: unknown): string {
     WebFetch: ['url'],
     WebSearch: ['query'],
     TodoWrite: ['todos'],
+    // agy (Antigravity Desktop + CLI)
+    run_command: ['CommandLine', 'command', 'cmd'],
+    read_file: ['Path', 'file_path', 'path'],
+    edit_file: ['Path', 'file_path', 'path'],
+    write_file: ['Path', 'file_path', 'path'],
+    search_web: ['query'],
+    webview_browser: ['intention', 'url', 'action'],
+    invoke_subagent: ['Role', 'TypeName', 'Prompt'],
+    send_message: ['Message', 'Recipient'],
+    update_focus: ['focus'],
+    manage_task: ['Action', 'TaskId'],
+    schedule: ['Prompt', 'CronExpression', 'DurationSeconds'],
   };
-  const keys = preferred[toolName] ?? ['file_path', 'filePath', 'path', 'command', 'cmd', 'url', 'query', 'pattern', 'name', 'description'];
+  const keys = preferred[toolName] ?? [
+    'file_path',
+    'filePath',
+    'path',
+    'Path',
+    'command',
+    'cmd',
+    'CommandLine',
+    'url',
+    'query',
+    'pattern',
+    'name',
+    'description',
+  ];
   for (const k of keys) {
     const v = obj[k];
     if (typeof v === 'string' && v.length > 0) {
