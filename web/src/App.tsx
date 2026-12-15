@@ -110,18 +110,6 @@ export function App(): JSX.Element {
     );
   }, [liveSource]);
 
-  const onImport = useCallback(
-    async (path: string) => {
-      try {
-        await api.importPath(path);
-        await loadLibrary(true);
-      } catch (e) {
-        setLoadError(`Import failed: ${(e as Error).message}`);
-      }
-    },
-    [loadLibrary],
-  );
-
   const banner = loadError && (
     <div className="error-banner">
       {loadError}
@@ -131,9 +119,9 @@ export function App(): JSX.Element {
     </div>
   );
 
-  const openHarbor = useCallback((id: string) => {
+  const openImport = useCallback((id?: string) => {
     void loadLibrary();
-    void loadRun(id);
+    if (id) void loadRun(id);
   }, [loadLibrary, loadRun]);
 
   const removeHarbor = useCallback((ids: string[]) => {
@@ -159,7 +147,7 @@ export function App(): JSX.Element {
       </div>
       <h2>Agent Run Inspector</h2>
       <p>
-        Select a session or use <strong>+</strong> to import a trace by path or open Harbor rollouts.
+        Select a session, use <strong>+</strong> for local traces, or choose <strong>Harbor</strong> to import offline rollouts.
         <br />
         Claude Code sessions come from <span className="mono">~/.claude/projects</span>, Codex from{' '}
         <span className="mono">~/.codex/sessions</span>,
@@ -185,8 +173,7 @@ export function App(): JSX.Element {
         onSelect={loadRun}
         onRefresh={refreshLibrary}
         refreshing={refreshing}
-        onImport={onImport}
-        onHarbor={openHarbor}
+        onImported={openImport}
         onRemoved={removeHarbor}
       />
       {snapshot && reading ? (

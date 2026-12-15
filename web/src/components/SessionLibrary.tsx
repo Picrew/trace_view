@@ -3,9 +3,10 @@ import { useVirtualizer } from '@tanstack/react-virtual';
 import type { SessionSummary } from '../types.js';
 import { PROVIDER_LABEL, dateGroup, fmtBytes, fmtDuration, fmtTokens, relativeTime } from '../format.js';
 import { HarborImport, HarborSelection } from './HarborImport.js';
+import { LocalImport } from './LocalImport.js';
 import { IconPlus, IconRefresh, IconSearch } from './Icons.js';
 
-const PROVIDER_ORDER: string[] = ['claude-code', 'codex', 'opencode', 'pi', 'agy', 'harbor', 'generic'];
+const PROVIDER_ORDER: string[] = ['claude-code', 'codex', 'opencode', 'pi', 'generic', 'agy'];
 const PROVIDER_ABBR: Record<string, string> = {
   'claude-code': 'CC',
   codex: 'CX',
@@ -26,8 +27,7 @@ export const SessionLibrary = memo(function SessionLibrary({
   onSelect,
   onRefresh,
   refreshing,
-  onImport,
-  onHarbor,
+  onImported,
   onRemoved,
 }: {
   sessions: SessionSummary[];
@@ -35,15 +35,15 @@ export const SessionLibrary = memo(function SessionLibrary({
   onSelect: (id: string) => void;
   onRefresh: () => void;
   refreshing: boolean;
-  onImport: (path: string) => void;
-  onHarbor: (id: string) => void;
+  onImported: (id?: string) => void;
   onRemoved: (ids: string[]) => void;
 }): JSX.Element {
   const [filter, setFilter] = useState('');
   const [providerFilter, setProviderFilter] = useState<Set<string>>(new Set());
   const [importOpen, setImportOpen] = useState(false);
   const [importing, setImporting] = useState(false);
-  const [importPath, setImportPath] = useState('');
+  const importToggle = useRef<HTMLButtonElement>(null);
+  const pendingImport = useRef<string>();
 
   const filtered = useMemo(() => {
     const q = filter.toLowerCase();
@@ -67,12 +67,12 @@ export const SessionLibrary = memo(function SessionLibrary({
     return c;
   }, [sessions]);
 
-  // Chip order: known providers first, then any unexpected ones (never hidden).
+  // Harbor has a permanent import action, even before its first rollout.
   const chipProviders = useMemo(() => {
     const present = Object.keys(counts);
     return [
       ...PROVIDER_ORDER.filter((p) => counts[p]),
-      ...present.filter((p) => !PROVIDER_ORDER.includes(p)).sort(),
+      ...present.filter((p) => p !== 'harbor' && !PROVIDER_ORDER.includes(p)).sort(),
     ];
   }, [counts]);
 
@@ -107,13 +107,22 @@ export const SessionLibrary = memo(function SessionLibrary({
     if (listRef.current) listRef.current.scrollTop = 0;
   }, [filter, providerFilter]);
 
-  // The first imported record can be outside the mounted window of a large batch.
+  // The run may open before the refreshed library includes its row.
   useLayoutEffect(() => {
-    if (providerFilter.size === 1 && providerFilter.has('harbor') && selectedId) {
-      const index = filtered.findIndex(s => s.id === selectedId);
-      if (index >= 0) list.scrollToIndex(index, { align: 'auto' });
-    }
-  }, [selectedId, providerFilter, filtered, list]);
+    if (!selectedId || pendingImport.current !== selectedId) return;
+    const index = filtered.findIndex(s => s.id === selectedId);
+    if (index < 0) return;
+    list.scrollToIndex(index, { align: 'auto' });
+    pendingImport.current = undefined;
+  }, [selectedId, filtered, list]);
+
+  const finishImport = (id?: string, provider?: string) => {
+    pendingImport.current = id;
+    setImportOpen(false);
+    setFilter('');
+    setProviderFilter(new Set(provider ? [provider] : []));
+    onImported(id);
+  };
 
   const toggleProvider = (p: string) => {
     setProviderFilter((prev) => {
@@ -123,6 +132,19 @@ export const SessionLibrary = memo(function SessionLibrary({
       return next;
     });
   };
+
+  const providerChip = (p: string) => (
+    <button
+      key={p}
+      className={`provider-chip provider-${p} ${providerFilter.size === 0 || providerFilter.has(p) ? 'on' : 'off'}`}
+      onClick={() => toggleProvider(p)}
+      aria-pressed={providerFilter.has(p)}
+    >
+      <span className="provider-dot" />
+      {PROVIDER_LABEL[p] ?? p}
+      <span className="chip-count">{counts[p]}</span>
+    </button>
+  );
 
   return (
     <div className="library">
@@ -143,9 +165,10 @@ export const SessionLibrary = memo(function SessionLibrary({
           </button>
           <button
             className={`icon-btn ${importOpen ? 'on' : ''}`}
-            title="Import a local path or Harbor rollouts"
+            ref={importToggle}
+            title="Import traces from a file or folder"
             disabled={importing}
-            aria-label="Import a trace file or folder by path, or Harbor rollouts"
+            aria-label="Import traces from a file or folder"
             aria-expanded={importOpen}
             onClick={() => setImportOpen(!importOpen)}
           >
@@ -155,29 +178,15 @@ export const SessionLibrary = memo(function SessionLibrary({
       </div>
 
       {importOpen && (
-        <div className="import-box">
-          <input
-            autoFocus
-            disabled={importing}
-            aria-label="Trace file or folder path"
-            placeholder="/absolute/path/to/trace.jsonl or folder"
-            value={importPath}
-            onChange={(e) => setImportPath(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && importPath.trim()) {
-                onImport(importPath.trim());
-                setImportPath('');
-                setImportOpen(false);
-              }
-            }}
-          />
-          <div className="import-hint">Press Enter to open a local path in place.</div>
-          <HarborImport onBusy={setImporting} onComplete={id => {
-            setFilter('');
-            setProviderFilter(new Set(['harbor']));
-            onHarbor(id);
-          }} />
-        </div>
+        <LocalImport
+          busy={importing}
+          onBusy={setImporting}
+          onComplete={finishImport}
+          onCancel={() => {
+            setImportOpen(false);
+            importToggle.current?.focus();
+          }}
+        />
       )}
 
       <div className="library-search">
@@ -186,18 +195,14 @@ export const SessionLibrary = memo(function SessionLibrary({
       </div>
 
       <div className={`provider-chips ${providerFilter.size > 0 ? 'filtering' : ''}`}>
-        {chipProviders.map((p) => (
-          <button
-            key={p}
-            className={`provider-chip provider-${p} ${providerFilter.size === 0 || providerFilter.has(p) ? 'on' : 'off'}`}
-            onClick={() => toggleProvider(p)}
-            aria-pressed={providerFilter.has(p)}
-          >
-            <span className="provider-dot" />
-            {PROVIDER_LABEL[p] ?? p}
-            <span className="chip-count">{counts[p]}</span>
-          </button>
-        ))}
+        {chipProviders.map(providerChip)}
+        <HarborImport
+          busy={importing}
+          onBusy={setImporting}
+          onComplete={id => finishImport(id, 'harbor')}
+        >
+          {counts.harbor ? providerChip('harbor') : null}
+        </HarborImport>
       </div>
 
       {!importing && providerFilter.size === 1 && providerFilter.has('harbor') && filtered.length > 0 && (
