@@ -1,0 +1,6 @@
+{
+  "messages": [
+    { "role": "user", "content": "What is 12 - 4?" },
+    { "role": "assistant", "content": "8" }
+  ]
+}

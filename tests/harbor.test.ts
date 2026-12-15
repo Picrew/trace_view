@@ -75,6 +75,22 @@ describe('explicit offline Harbor imports', () => {
   const open = async (id: string): Promise<ParsedRun> => (await fetch(base + '/runs/' + id + '/snapshot')).json();
   const list = async (): Promise<SessionSummary[]> => (await (await fetch(base + '/library?rebuild=1')).json()).sessions;
 
+  it('imports every example shown in the offline guide, including both JSONL lines', async () => {
+    const files = ['agent/trajectory.json', 'trajectory.native.json', 'rollouts.jsonl'];
+    for (const name of files) {
+      const contents = await readFile(path.join('docs/harbor', name), 'utf8');
+      const report = await upload(path.basename(name), contents);
+      expect(report).toMatchObject({ imported: name.endsWith('.jsonl') ? 2 : 1, duplicates: 0, skipped: 0 });
+    }
+    const sessions = await list();
+    expect(sessions).toHaveLength(4);
+    expect(sessions.filter(s => s.harbor?.reward !== undefined).map(s => s.harbor?.reward)).toEqual([1, 0]);
+    for (const session of sessions) {
+      const { events } = await open(session.id);
+      expect(events.map(event => event.kind)).toEqual(['user_message', 'turn_boundary', 'assistant_message']);
+    }
+  });
+
   it('displays original steps, metrics, parallel tools and out-of-order observations', async () => {
     const report = await upload('trajectory.json', JSON.stringify(atif, null, 2));
     expect(report).toMatchObject({ imported: 1, duplicates: 0, skipped: 0 });

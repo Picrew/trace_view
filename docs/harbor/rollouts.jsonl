@@ -1,0 +1,2 @@
+{"prompt":[{"role":"user","content":"What is 3 + 2?"}],"completion":[{"role":"assistant","content":"5"}],"reward":1}
+{"prompt":[{"role":"user","content":"What is 7 - 2?"}],"completion":[{"role":"assistant","content":"4"}],"reward":0}

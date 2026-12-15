@@ -1,4 +1,5 @@
-import { useRef, useState, type ReactNode } from 'react';
+import { useLayoutEffect, useRef, useState, type DragEvent, type ReactNode } from 'react';
+import { HarborGuide } from './HarborGuide.js';
 import { IconClose } from './Icons.js';
 import { api } from '../api.js';
 import type { HarborImportResult, SessionSummary } from '../types.js';
@@ -9,13 +10,20 @@ export function HarborImport({ children, busy, onComplete, onBusy }: {
   onComplete: (id: string) => void;
   onBusy: (busy: boolean) => void;
 }): JSX.Element {
+  const guide = useRef<HTMLDialogElement>(null);
   const picker = useRef<HTMLInputElement>(null);
+  const [guideOpen, setGuideOpen] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [progress, setProgress] = useState('');
   const [reports, setReports] = useState<HarborImportResult[]>([]);
 
+  useLayoutEffect(() => {
+    if (guideOpen) guide.current?.showModal();
+  }, [guideOpen]);
+
   async function importFiles(files: File[]) {
     if (!files.length || busy) return;
+    guide.current?.close();
     onBusy(true);
     setReports([]);
     const results: HarborImportResult[] = [];
@@ -36,38 +44,61 @@ export function HarborImport({ children, busy, onComplete, onBusy }: {
     if (first) onComplete(first);
   }
 
+  const dropZone = {
+    onDragOver(e: DragEvent) {
+      e.preventDefault();
+      setDragging(true);
+    },
+    onDragLeave(e: DragEvent) {
+      if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragging(false);
+    },
+    onDrop(e: DragEvent) {
+      e.preventDefault();
+      setDragging(false);
+      void importFiles(Array.from(e.dataTransfer.files));
+    },
+  };
+
   const count = (key: 'imported' | 'duplicates' | 'skipped') => reports.reduce((n, report) => n + report[key], 0);
   return (
     <>
-      <input
-        ref={picker} type="file" multiple hidden accept=".json,.jsonl" aria-label="Harbor JSON or JSONL files"
-        onChange={e => {
-          void importFiles(Array.from(e.target.files ?? []));
-          e.target.value = '';
-        }}
-      />
-      <div
-        className={`harbor-import ${dragging ? 'over' : ''}`}
-        onDragOver={e => { e.preventDefault(); setDragging(true); }}
-        onDragLeave={() => setDragging(false)}
-        onDrop={e => {
-          e.preventDefault();
-          setDragging(false);
-          void importFiles(Array.from(e.dataTransfer.files));
-        }}
-      >
+      <div className={`harbor-import ${dragging ? 'over' : ''}`} {...dropZone}>
         {children}
         <button
           className={children ? 'harbor-drop' : 'harbor-drop provider-harbor'}
           aria-label="Import Harbor rollouts"
-          title="Choose or drop Harbor JSON / JSONL files. Local copies only."
+          title="View Harbor file examples and import JSON or JSONL"
+          aria-haspopup="dialog"
           disabled={busy}
-          onClick={() => picker.current?.click()}
+          onClick={() => setGuideOpen(true)}
         >
           {!children && <><span className="provider-dot" />Harbor</>}
           <span className="harbor-action">Import</span>
         </button>
       </div>
+      <dialog
+        ref={guide}
+        aria-labelledby="harbor-guide-title"
+        className={`harbor-guide ${dragging ? 'over' : ''}`}
+        onClick={e => { if (e.target === e.currentTarget) e.currentTarget.close(); }}
+        onKeyDown={e => e.stopPropagation()}
+        onClose={() => {
+          setGuideOpen(false);
+          setDragging(false);
+        }}
+        {...dropZone}
+      >
+        <input
+          ref={picker} type="file" multiple hidden accept=".json,.jsonl" aria-label="Harbor JSON or JSONL files"
+          onChange={e => {
+            void importFiles(Array.from(e.target.files ?? []));
+            e.target.value = '';
+          }}
+        />
+        {guideOpen && (
+          <HarborGuide onChoose={() => picker.current?.click()} onClose={() => guide.current?.close()} />
+        )}
+      </dialog>
       {progress && <div className="harbor-report" role="status">Importing {progress}</div>}
       {reports.length > 0 && (
         <div className="harbor-report" role="status">
