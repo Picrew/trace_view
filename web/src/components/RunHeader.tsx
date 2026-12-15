@@ -6,10 +6,12 @@ export function RunHeader({
   run,
   fileChanges,
   onShowFiles,
+  onNextError,
   filesOpen,
 }: {
   run: TraceRun;
   fileChanges: FileChangeSummary[];
+  onNextError: () => void;
   onShowFiles: () => void;
   filesOpen: boolean;
 }): JSX.Element {
@@ -72,7 +74,12 @@ export function RunHeader({
           <Stat label="Duration" value={fmtDuration(run.durationMs)} />
           <Stat label="Requests" value={String(s.requests)} />
           <Stat label="Tools" value={String(s.toolCalls)} />
-          <Stat label="Errors" value={String(s.errors)} cls={s.errors > 0 ? 'bad' : 'zero'} />
+          {s.errors ? (
+            <button className="stat bad" title="Jump to next error" onClick={onNextError}>
+              <span className="stat-value">{s.errors}</span>
+              <span className="stat-label">Errors</span>
+            </button>
+          ) : <Stat label="Errors" value="0" cls="zero" />}
         </div>
         <div className="stat-group secondary">
           <Stat label="Events" value={String(s.events)} />

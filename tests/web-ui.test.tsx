@@ -218,11 +218,15 @@ describe('web UI (jsdom render)', () => {
     expect(container.querySelector('.tool-detail')).toBeNull();
   });
 
-  it('opens the inspector with metadata and raw JSON on event click', async () => {
+  it('expands tools inline and opens the inspector only on explicit inspection', async () => {
     const toolHeader = container.querySelector('.tool-row .tool-header') as HTMLButtonElement;
     await act(async () => {
       toolHeader.click();
     });
+    expect(toolHeader.getAttribute('aria-expanded')).toBe('true');
+    expect(container.querySelector('.inspector')).toBeNull();
+    const inspect = container.querySelector<HTMLButtonElement>('.tool-inspect-btn')!;
+    await act(async () => inspect.click());
     await waitFor(() => container.querySelector('.inspector') !== null);
     const text = container.textContent!;
     expect(text).toContain('Inspector');

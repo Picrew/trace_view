@@ -1,54 +1,73 @@
-import { createContext, useContext, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createContext, useContext, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import type { FileChangeEvent, StructuredPatch, ToolCallEvent, ToolResultEvent, TraceEvent } from '../types.js';
 import type { Row, ToolPair } from '../rows.js';
-import { api } from '../api.js';
-import { buildRows, rowIndexByEvent } from '../rows.js';
+import type { Jump, Reading } from '../navigation.js';
+import { api, type SearchMatch } from '../api.js';
+import { buildRows, expandRows, rowIndexByEvent } from '../rows.js';
 import { fmtDuration, fmtTime, fmtTokens } from '../format.js';
 import { Highlight, splitHighlight } from '../highlight.js';
 import { SafeMarkdown } from './SafeMarkdown.js';
 import { JsonView } from './JsonView.js';
 import { IconAlert, IconArrowDown, IconCheck, IconChevron, IconCompact, IconImage, IconInfo, IconSearch, IconUnknown } from './Icons.js';
 
+type Inspect = (id: string, trigger?: HTMLElement) => void;
 const RunId = createContext('');
+const ErrorActions = createContext<(id: string) => ReactNode>(() => null);
 
 export function Trajectory({
   runId,
   events,
   selectedEventId,
   onSelect,
-  autoScrollSeq,
+  jump,
+  errorActions,
+  reading,
   live,
   searchQuery,
   matchEventIds,
-  activeMatchId,
+  activeMatch,
 }: {
   runId: string;
   events: TraceEvent[];
   selectedEventId: string | null;
-  onSelect: (eventId: string) => void;
-  autoScrollSeq: number;
+  onSelect: Inspect;
+  jump: Jump;
+  errorActions: (id: string) => ReactNode;
+  reading: Reading;
   live: boolean;
   searchQuery: string;
   matchEventIds: ReadonlySet<string>;
-  activeMatchId: string | null;
+  activeMatch?: SearchMatch;
 }): JSX.Element {
   const parentRef = useRef<HTMLDivElement>(null);
-  const rows = useMemo(() => buildRows(events), [events]);
-  const [expanded, setExpanded] = useState<Set<string>>(new Set());
-  const [reasoningOpen, setReasoningOpen] = useState<Set<string>>(new Set());
-  const [follow, setFollow] = useState(true);
+  const [expanded, setExpanded] = useState(reading.expanded);
+  const [reasoningOpen, setReasoningOpen] = useState(reading.reasoningOpen);
+  const [follow, setFollow] = useState(reading.follow);
+  const groups = useMemo(() => buildRows(events), [events]);
+  const rows = useMemo(() => expandRows(groups, expanded), [groups, expanded]);
+  const indexByEvent = useMemo(() => rowIndexByEvent(rows), [rows]);
+  const matchIndex = activeMatch && indexByEvent.get(activeMatch.eventId);
+
+  useLayoutEffect(() => {
+    reading.expanded = expanded;
+    reading.reasoningOpen = reasoningOpen;
+    reading.follow = follow;
+  }, [reading, expanded, reasoningOpen, follow]);
 
   const toggle = useCallback((key: string) => {
-    setExpanded((prev) => {
-      const next = new Set(prev);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
-      return next;
-    });
+    setFollow(false);
+    setExpanded(prev => toggled(prev, key));
+  }, []);
+  const toggleReasoning = useCallback((key: string) => {
+    setFollow(false);
+    setReasoningOpen(prev => toggled(prev, key));
   }, []);
 
+  const restore = 'restore' in jump ? jump.restore : undefined;
   const virtualizer = useVirtualizer({
+    // Keep the intra-row offset while the virtualizer refines its height estimates.
+    scrollPaddingStart: -(restore?.anchor?.offset ?? 0),
     count: rows.length,
     getScrollElement: () => parentRef.current,
     estimateSize: (i) => estimateRow(rows[i]),
@@ -58,114 +77,114 @@ export function Trajectory({
     initialRect: { width: 1000, height: 600 },
   });
 
-  // Jump-to-event handling.
-  const indexByEvent = useMemo(() => rowIndexByEvent(rows), [rows]);
-
-  const lastJumpRef = useRef<{ id: string | null; seq: number }>({ id: null, seq: -1 });
-  useEffect(() => {
-    if (!selectedEventId) return;
-    const last = lastJumpRef.current;
-    if (last.id === selectedEventId && last.seq === autoScrollSeq) return;
-    lastJumpRef.current = { id: selectedEventId, seq: autoScrollSeq };
-    const idx = indexByEvent.get(selectedEventId);
-    if (idx !== undefined) {
-      virtualizer.scrollToIndex(idx, { align: 'center' });
-      // Expand the containing aggregate/tool row if hidden.
-      const row = rows[idx];
-      if (row.kind === 'tool' || row.kind === 'aggregate') {
-        const key = row.key;
-        setExpanded((prev) => (prev.has(key) ? prev : new Set(prev).add(key)));
-      }
+  // A jump is consumed once, after the target has its own measured row.
+  // A live append or a width change must never replay it.
+  const handled = useRef<Jump>();
+  useLayoutEffect(() => {
+    if (follow && rows.length && (handled.current === jump || restore?.follow)) {
+      virtualizer.scrollToIndex(rows.length - 1, { align: 'end' });
     }
-  }, [selectedEventId, autoScrollSeq, indexByEvent, rows, virtualizer]);
+  }, [follow, rows.length, jump, restore]);
 
-  // Live-tail auto-follow: ON while the user stays at the bottom; scrolling
-  // up pauses it and shows a "follow" pill. No invisible re-pinning — the
-  // user decides when to resume.
-  const followRef = useRef(true);
-  const suppressScrollEval = useRef(false);
-  const onScroll = () => {
-    if (suppressScrollEval.current) return; // our own programmatic scroll
-    const el = parentRef.current;
-    if (!el) return;
-    const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
-    if (followRef.current && !atBottom) {
-      followRef.current = false;
+  useLayoutEffect(() => {
+    if (handled.current === jump) return;
+    if ('id' in jump) {
+      const index = indexByEvent.get(jump.id);
+      if (index === undefined) return;
+      const row = rows[index];
       setFollow(false);
-    }
-  };
-  const jumpToBottom = useCallback(() => {
-    const el = parentRef.current;
-    if (!el) return;
-    followRef.current = true;
-    setFollow(true);
-    el.scrollTop = el.scrollHeight;
-  }, []);
-  useEffect(() => {
-    if (followRef.current) {
-      const el = parentRef.current;
-      if (el) {
-        // Suppress the scroll-event evaluation our own jump triggers.
-        suppressScrollEval.current = true;
-        el.scrollTop = el.scrollHeight;
-        requestAnimationFrame(() => {
-          suppressScrollEval.current = false;
-        });
+      if (row.kind !== 'event' && !expanded.has(row.key)) {
+        setExpanded(prev => new Set(prev).add(row.key));
+        return;
+      }
+      // A session switch can unmount the list before the browser's scroll event.
+      reading.anchor = { key: row.key, offset: 0 };
+      virtualizer.scrollToIndex(index, { align: 'start' });
+    } else {
+      const { anchor, follow } = jump.restore;
+      reading.anchor = anchor;
+      setFollow(follow);
+      if (!follow && rows.length) {
+        const index = anchor ? rows.findIndex(row => row.key === anchor.key) : -1;
+        if (index >= 0) virtualizer.scrollToIndex(index, { align: 'start' });
+        else virtualizer.scrollToOffset(0);
       }
     }
-  }, [rows.length]);
+    handled.current = jump;
+  }, [jump, reading, indexByEvent, rows, expanded, virtualizer]);
 
+  const onScroll = () => {
+    const el = parentRef.current!;
+    const item = virtualizer.getVirtualItemForOffset(el.scrollTop);
+    if (item) reading.anchor = { key: String(item.key), offset: el.scrollTop - item.start };
+    if (follow && el.scrollHeight - el.scrollTop - el.clientHeight > 24) setFollow(false);
+  };
   return (
-    <RunId.Provider value={runId}>
-      <div className="trajectory-wrap">
-        <div className="trajectory" ref={parentRef} onScroll={onScroll}>
-          <div style={{ height: virtualizer.getTotalSize(), position: 'relative', width: '100%' }}>
-            {virtualizer.getVirtualItems().map((vi) => (
-              <div
-                key={vi.key}
-                data-index={vi.index}
-                ref={virtualizer.measureElement}
-                style={{
-                  position: 'absolute',
-                  top: 0,
-                  left: 0,
-                  width: '100%',
-                  transform: `translateY(${vi.start}px)`,
-                }}
-              >
-                <RowView
-                  row={rows[vi.index]}
-                  expanded={expanded}
-                  onToggle={toggle}
-                  reasoningOpen={reasoningOpen}
-                  onToggleReasoning={(k) =>
-                    setReasoningOpen((prev) => {
-                      const next = new Set(prev);
-                      if (next.has(k)) next.delete(k);
-                      else next.add(k);
-                      return next;
-                    })
-                  }
-                  selectedEventId={selectedEventId}
-                  onSelect={onSelect}
-                  searchQuery={searchQuery}
-                  matchEventIds={matchEventIds}
-                  activeMatchId={activeMatchId}
-                />
-              </div>
-            ))}
+    <ErrorActions.Provider value={errorActions}>
+      <RunId.Provider value={runId}>
+        <div className="trajectory-wrap">
+          <div className="trajectory" ref={parentRef} onScroll={onScroll}>
+            <div style={{ height: virtualizer.getTotalSize(), position: 'relative', width: '100%' }}>
+              {virtualizer.getVirtualItems().map((vi) => (
+                <div
+                  key={vi.key}
+                  data-index={vi.index}
+                  className={isChild(rows[vi.index]) ? 'aggregate-body' : undefined}
+                  ref={virtualizer.measureElement}
+                  style={{
+                    position: 'absolute',
+                    top: 0,
+                    left: 0,
+                    width: '100%',
+                    transform: `translateY(${vi.start}px)`,
+                  }}
+                >
+                  {activeMatch && vi.index === matchIndex && rows[vi.index].kind !== 'aggregate' && (
+                    <div className="match-excerpt">
+                      <span>{activeMatch.matchedInRaw ? 'Raw match' : 'Match'}</span>
+                      <span><Highlight text={activeMatch.snippet} query={searchQuery.replace(/\s+/g, ' ')} /></span>
+                      {activeMatch.matchedInRaw && (
+                        <button className="tool-context" onClick={e => onSelect(activeMatch.eventId, e.currentTarget)}>Inspect raw</button>
+                      )}
+                    </div>
+                  )}
+                  <RowView
+                    row={rows[vi.index]}
+                    expanded={expanded}
+                    onToggle={toggle}
+                    reasoningOpen={reasoningOpen}
+                    onToggleReasoning={toggleReasoning}
+                    selectedEventId={selectedEventId}
+                    onSelect={onSelect}
+                    searchQuery={searchQuery}
+                    matchEventIds={matchEventIds}
+                    activeMatchId={activeMatch?.eventId ?? null}
+                  />
+                </div>
+              ))}
+            </div>
+            {rows.length === 0 && <div className="trajectory-empty">No events match the current filters.</div>}
           </div>
-          {rows.length === 0 && <div className="trajectory-empty">No events match the current filters.</div>}
+          {live && !follow && (
+            <button className="follow-btn" onClick={() => setFollow(true)} title="Follow live events">
+              <IconArrowDown size={13} />
+              Follow live
+            </button>
+          )}
         </div>
-        {live && !follow && (
-          <button className="follow-btn" onClick={jumpToBottom} title="Follow live events">
-            <IconArrowDown size={13} />
-            Follow live
-          </button>
-        )}
-      </div>
-    </RunId.Provider>
+      </RunId.Provider>
+    </ErrorActions.Provider>
   );
+}
+
+function isChild(row: Row): boolean {
+  return row.kind === 'tool' && !!row.flat;
+}
+
+function toggled(previous: Set<string>, key: string): Set<string> {
+  const next = new Set(previous);
+  if (!next.delete(key)) next.add(key);
+  return next;
 }
 
 function estimateRow(row: Row): number {
@@ -184,8 +203,7 @@ function estimateRow(row: Row): number {
         return 36;
     }
   }
-  if (row.kind === 'tool') return 36;
-  return 40;
+  return 28;
 }
 
 const RowView = memo(function RowView({
@@ -206,16 +224,16 @@ const RowView = memo(function RowView({
   reasoningOpen: Set<string>;
   onToggleReasoning: (key: string) => void;
   selectedEventId: string | null;
-  onSelect: (eventId: string) => void;
+  onSelect: Inspect;
   searchQuery: string;
   matchEventIds: ReadonlySet<string>;
   activeMatchId: string | null;
 }): JSX.Element {
   if (row.kind === 'tool') {
-    return <ToolRow pair={row.pair} expanded={expanded.has(row.key)} onToggle={() => onToggle(row.key)} selectedEventId={selectedEventId} onSelect={onSelect} searchQuery={searchQuery} matchEventIds={matchEventIds} activeMatchId={activeMatchId} />;
+    return <ToolRow pair={row.pair} flat={row.flat} expanded={expanded.has(row.key)} onToggle={() => onToggle(row.key)} selectedEventId={selectedEventId} onSelect={onSelect} searchQuery={searchQuery} matchEventIds={matchEventIds} activeMatchId={activeMatchId} />;
   }
   if (row.kind === 'aggregate') {
-    return <AggregateRow pairs={row.pairs} expanded={expanded.has(row.key)} onToggle={() => onToggle(row.key)} selectedEventId={selectedEventId} onSelect={onSelect} searchQuery={searchQuery} matchEventIds={matchEventIds} activeMatchId={activeMatchId} />;
+    return <AggregateRow pairs={row.pairs} expanded={expanded.has(row.key)} onToggle={() => onToggle(row.key)} matchEventIds={matchEventIds} activeMatchId={activeMatchId} />;
   }
   const e = row.event;
   switch (e.kind) {
@@ -228,11 +246,11 @@ const RowView = memo(function RowView({
     case 'reasoning':
       return <ReasoningRow e={e} open={reasoningOpen.has(e.id)} onToggle={() => onToggleReasoning(e.id)} selected={e.id === selectedEventId} onSelect={onSelect} searchQuery={searchQuery} matched={matchEventIds.has(e.id)} />;
     case 'turn_boundary':
-      return <BoundaryRow e={e} onSelect={onSelect} />;
+      return <BoundaryRow e={e} selected={e.id === selectedEventId} onSelect={onSelect} />;
     case 'system':
       return <SmallRow e={e} tone="system" icon={<IconInfo size={13} />} text={`${e.subtype ?? 'system'}${e.text ? ` — ${e.text}` : ''}`} onSelect={onSelect} searchQuery={searchQuery} />;
     case 'error':
-      return <SmallRow e={e} tone="error" icon={<IconAlert size={13} />} text={e.message} onSelect={onSelect} searchQuery={searchQuery} />;
+      return <SmallRow e={e} tone={e.id === selectedEventId ? 'error selected' : 'error'} icon={<IconAlert size={13} />} text={e.message} onSelect={onSelect} searchQuery={searchQuery} />;
     case 'compaction':
       return <SmallRow e={e} tone="warn" icon={<IconCompact size={13} />} text={e.text ?? 'Context compacted'} onSelect={onSelect} searchQuery={searchQuery} />;
     case 'file_change':
@@ -389,7 +407,7 @@ function ReasoningRow({
   );
 }
 
-function BoundaryRow({ e, onSelect }: { e: Extract<TraceEvent, { kind: 'turn_boundary' }>; onSelect: (id: string) => void }): JSX.Element {
+function BoundaryRow({ e, selected, onSelect }: { selected: boolean; e: Extract<TraceEvent, { kind: 'turn_boundary' }>; onSelect: (id: string) => void }): JSX.Element {
   const params: string[] = [];
   if (e.effort) params.push(e.effort);
   if (e.permissionMode) params.push(e.permissionMode);
@@ -397,7 +415,7 @@ function BoundaryRow({ e, onSelect }: { e: Extract<TraceEvent, { kind: 'turn_bou
   if (e.sandboxPolicy) params.push(e.sandboxPolicy);
   if (e.thinking) params.push(`thinking:${e.thinking}`);
   return (
-    <div className="row boundary-row" onClick={() => onSelect(e.id)}>
+    <div className={`row boundary-row ${selected ? 'selected' : ''}`} onClick={() => onSelect(e.id)}>
       <span className="boundary-label">
         <span className="boundary-tag">Request {e.requestIndex + 1}</span>
         <span className="boundary-meta">
@@ -471,22 +489,15 @@ function AggregateRow({
   pairs,
   expanded,
   onToggle,
-  selectedEventId,
-  onSelect,
-  searchQuery,
   matchEventIds,
   activeMatchId,
 }: {
   pairs: ToolPair[];
   expanded: boolean;
   onToggle: () => void;
-  selectedEventId: string | null;
-  onSelect: (eventId: string) => void;
-  searchQuery: string;
   matchEventIds: ReadonlySet<string>;
   activeMatchId: string | null;
 }): JSX.Element {
-  const [openTool, setOpenTool] = useState<string | null>(null);
   const counts = new Map<string, { n: number; cat: string }>();
   for (const p of pairs) {
     const name = p.call?.toolName ?? p.result?.toolName ?? '?';
@@ -530,22 +541,6 @@ function AggregateRow({
           </button>
         </div>
       </div>
-      {expanded && (
-        <div className="aggregate-body">
-          {pairs.map((pair) => {
-            const key = (pair.call ?? pair.result!).id;
-            return (
-              <ToolRow
-                key={key} pair={pair} flat
-                expanded={openTool === key}
-                onToggle={() => setOpenTool(openTool === key ? null : key)}
-                selectedEventId={selectedEventId} onSelect={onSelect}
-                searchQuery={searchQuery} matchEventIds={matchEventIds} activeMatchId={activeMatchId}
-              />
-            );
-          })}
-        </div>
-      )}
     </div>
   );
 }
@@ -565,12 +560,13 @@ function ToolRow({
   expanded: boolean;
   onToggle: () => void;
   selectedEventId: string | null;
-  onSelect: (id: string) => void;
+  onSelect: Inspect;
   flat?: boolean;
   searchQuery: string;
   matchEventIds: ReadonlySet<string>;
   activeMatchId: string | null;
 }): JSX.Element {
+  const errorActions = useContext(ErrorActions);
   const call = pair.call;
   const result = pair.result;
   const anchor = call ?? result!;
@@ -593,10 +589,7 @@ function ToolRow({
         <button
           className="tool-header"
           aria-expanded={expanded}
-          onClick={() => {
-            onToggle();
-            if (!expanded) onSelect(anchor.id);
-          }}
+          onClick={onToggle}
         >
           <span className={`tool-cat cat-${call?.toolCategory ?? 'other'}`}>{name}</span>
           <span className="tool-summary mono" title={summary}>
@@ -609,7 +602,7 @@ function ToolRow({
           )}
           {dur !== undefined && <span className="tool-dur">{fmtDuration(dur)}</span>}
           {isError ? (
-            <span className="tool-status err">error</span>
+            <span className="tool-status err">{result.exitCode ? `exit ${result.exitCode}` : 'error'}</span>
           ) : result?.source.provider === 'codex' && result.resultKind === 'bash' && result.isError === undefined ? (
             <span className="tool-status pending" title="Exit status unavailable">?</span>
           ) : result ? (
@@ -629,15 +622,16 @@ function ToolRow({
             {result && <ToolPayload source={result} query={searchQuery} />}
             <div className="tool-meta">
               {call && <MetaChip label="call" value={call.callId} />}
-              {result && <MetaChip label="duration" value={fmtDuration(result.durationMs)} />}
+              {result?.durationMs !== undefined && <MetaChip label="duration" value={fmtDuration(result.durationMs)} />}
               {result?.exitCode !== undefined && <MetaChip label="exit" value={String(result.exitCode)} />}
               {result?.filePath && <MetaChip label="file" value={shortPath(result.filePath)} />}
               {call?.mcpServer && <MetaChip label="mcp" value={call.mcpServer} />}
+              {result?.isError && errorActions(result.id)}
               <span className="tool-inspect-actions">
                 {call && (
                   <button
                     className={`tool-inspect-btn ${selectedEventId === call.id ? 'active' : ''}`}
-                    onClick={() => onSelect(call.id)}
+                    onClick={e => onSelect(call.id, e.currentTarget)}
                   >
                     Inspect call
                   </button>
@@ -645,7 +639,7 @@ function ToolRow({
                 {result && (
                   <button
                     className={`tool-inspect-btn ${selectedEventId === result.id ? 'active' : ''}`}
-                    onClick={() => onSelect(result.id)}
+                    onClick={e => onSelect(result.id, e.currentTarget)}
                     title={result.truncated ? 'Output preview is truncated — open full raw JSON' : 'Inspect tool result raw JSON'}
                   >
                     {result.truncated ? 'Inspect full result →' : 'Inspect result'}

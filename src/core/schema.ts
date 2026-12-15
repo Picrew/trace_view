@@ -305,6 +305,8 @@ export interface FileChangeSummary {
   changeType: 'add' | 'modify' | 'delete';
   additions: number;
   deletions: number;
+  /** At least one source change omitted line counts. */
+  incompleteDiffstat?: boolean;
   /** Events (tool_call / file_change) that touched this file. */
   eventIds: string[];
 }

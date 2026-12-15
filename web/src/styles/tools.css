@@ -188,3 +188,12 @@
   border-color: var(--border-strong);
   background: var(--raised-2);
 }
+
+.tool-context {
+  color: var(--accent);
+  white-space: nowrap;
+  font-size: var(--fs-xs);
+}
+.tool-context:hover {
+  text-decoration: underline;
+}

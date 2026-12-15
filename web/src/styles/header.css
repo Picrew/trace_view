@@ -202,3 +202,20 @@
   background: var(--raised-2);
   border-color: var(--border-strong);
 }
+
+button.stat:hover .stat-label {
+  color: var(--error);
+  text-decoration: underline;
+}
+.run-sub > * {
+  max-width: 100%;
+  overflow: hidden;
+}
+@container (max-width: 840px) {
+  .run-header { padding-block: 8px; }
+  .run-stats { margin-top: 6px; row-gap: 4px; }
+  .stat-group { gap: 10px; }
+  .stat-group.secondary { order: 1; }
+  .run-fileinfo { display: none; }
+  .run-stats-right { justify-content: flex-end; }
+}

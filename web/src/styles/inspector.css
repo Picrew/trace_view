@@ -8,7 +8,7 @@
   min-height: 0;
   overflow: hidden;
 }
-.files-panel {
+.files-panel:not(:only-child) {
   max-height: 45%;
   border-bottom: 1px solid var(--border);
 }
@@ -168,4 +168,8 @@
   font-family: var(--mono);
   font-size: var(--fs-mono-sm);
   color: var(--faint);
+}
+
+.file-row[aria-current="true"] {
+  background: var(--selected);
 }

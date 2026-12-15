@@ -69,8 +69,11 @@ async function main(): Promise<void> {
         if (flat) flat.click();
       })()`);
       await new Promise((r) => setTimeout(r, 400));
+      failed = !check('inline expansion keeps the inspector closed', !(await page.$('.inspector')) && !!(await page.$('.tool-detail'))) || failed;
+      await page.click('.tool-inspect-btn');
+      await page.waitForSelector('.inspector');
       const hasInspector = (await page.$('.inspector')) !== null;
-      failed = !check('inspector opens on tool click', hasInspector) || failed;
+      failed = !check('explicit inspection opens the panel', hasInspector) || failed;
       await page.waitForSelector('.raw-json', { timeout: 5000 }).catch(() => undefined);
       const hasRaw = (await page.$('.raw-json')) !== null;
       failed = !check('raw JSON loads on demand', hasRaw) || failed;
