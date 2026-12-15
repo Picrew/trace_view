@@ -277,9 +277,11 @@ export function buildDerived(input: {
       case 'file_change': {
         stats.fileChanges++;
         const existing = fileChangeMap.get(e.path);
+        const incomplete = e.additions === undefined || e.deletions === undefined;
         const add = e.additions ?? 0;
         const del = e.deletions ?? 0;
         if (existing) {
+          if (incomplete) existing.incompleteDiffstat = true;
           existing.additions += add;
           existing.deletions += del;
           if (e.causedByEventId && !existing.eventIds.includes(e.causedByEventId)) {
@@ -289,6 +291,7 @@ export function buildDerived(input: {
           fileChangeMap.set(e.path, {
             path: e.path,
             changeType: e.changeType,
+            ...(incomplete && { incompleteDiffstat: true }),
             additions: add,
             deletions: del,
             eventIds: e.causedByEventId ? [e.causedByEventId] : [e.id],

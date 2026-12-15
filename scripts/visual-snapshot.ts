@@ -48,6 +48,9 @@ async function main(): Promise<void> {
       if (hdr) hdr.click();
     })()`);
     await sleep(700);
+    if (!(await page.$('.tool-detail'))) await page.click('.aggregate-body .tool-header');
+    await page.click('.tool-inspect-btn');
+    await page.waitForSelector('.inspector');
     await shot('04-tool-expanded');
 
     // 4. Files panel.

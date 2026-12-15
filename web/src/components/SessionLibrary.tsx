@@ -158,7 +158,7 @@ export const SessionLibrary = memo(function SessionLibrary({
 
       <div className="library-search">
         <IconSearch size={14} className="field-icon" />
-        <input aria-label="Search sessions" placeholder="Search sessions…" value={filter} onChange={(e) => setFilter(e.target.value)} />
+        <input aria-label="Search sessions" placeholder="Title, project, file or branch…" value={filter} onChange={(e) => setFilter(e.target.value)} />
       </div>
 
       <div className={`provider-chips ${providerFilter.size > 0 ? 'filtering' : ''}`}>
@@ -177,7 +177,9 @@ export const SessionLibrary = memo(function SessionLibrary({
       </div>
 
       <div className="library-list" ref={listRef}>
-        {groups.length === 0 && <div className="library-empty">No sessions match.</div>}
+        {groups.length === 0 && <div className="library-empty">No sessions match.
+          {filter && <p>Search covers titles, projects, filenames and branches. Open a session and press ⌘F to search its contents.</p>}
+        </div>}
         {groups.map(({ label, start, count }) => {
           const from = Math.max(first, start);
           const to = Math.min(end, start + count);

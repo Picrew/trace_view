@@ -26,7 +26,7 @@
   --muted: #9aa3b0;
   --subtle: #848c99;        /* section labels, placeholders */
   --meta: #7a828f;          /* dense list stats — weakest step still ≥ 4.5:1 */
-  --faint: #6b7380;
+  --faint: #838c99;
   --ghost: #4a515c;
 
   /* Selection: the one place a list row gets a coloured fill. */

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { api, type SearchMatch } from './api.js';
 
 const LIMIT = 200;
@@ -21,7 +21,13 @@ export function useTraceSearch(
   lastSeq: number,
   query: string,
   onFirstHit: (id: string) => void,
+  initialMatchId?: string,
 ) {
+  // Filter changes must not restart a pending query on a busy live stream.
+  const firstHit = useRef(onFirstHit);
+  const resume = useRef(initialMatchId);
+  const initialQuery = useRef(query);
+  useLayoutEffect(() => { firstHit.current = onFirstHit; }, [onFirstHit]);
   const [result, setResult] = useState<Results | null>(null);
   const [matchIndex, setMatchIndex] = useState(-1);
   const [searching, setSearching] = useState(false);
@@ -29,6 +35,7 @@ export function useTraceSearch(
   const pending = !current || (!current.truncated && lastSeq > current.through);
 
   useEffect(() => {
+    if (initialQuery.current !== query) resume.current = undefined;
     if (!runId || !revision || !query) {
       setResult(null);
       setMatchIndex(-1);
@@ -53,8 +60,10 @@ export function useTraceSearch(
           truncated: page.truncated || combined.length > LIMIT,
         });
         if (!previous.length) {
-          setMatchIndex(combined.length ? 0 : -1);
-          if (combined.length) onFirstHit(combined[0].eventId);
+          const restored = combined.findIndex(m => m.eventId === resume.current);
+          resume.current = undefined;
+          setMatchIndex(restored >= 0 ? restored : combined.length ? 0 : -1);
+          if (combined.length && restored < 0) firstHit.current(combined[0].eventId);
         }
       } catch {
         if (!signal.aborted && !current) setMatchIndex(-1);
@@ -66,7 +75,7 @@ export function useTraceSearch(
       clearTimeout(timer);
       controller.abort();
     };
-  }, [runId, revision, query, current, pending, onFirstHit]);
+  }, [runId, revision, query, current, pending]);
 
   return {
     matches: current?.matches ?? EMPTY,

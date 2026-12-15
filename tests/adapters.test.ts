@@ -293,6 +293,7 @@ describe('parseTraceFile (integration)', () => {
     expect(spans.filter((s) => s.track === 'model')).toHaveLength(6);
     expect(spans.filter((s) => s.spanKind === 'tool')).toHaveLength(3);
     expect(fileChanges).toHaveLength(1);
+    expect(fileChanges[0].incompleteDiffstat).toBeUndefined();
     expect(fileChanges[0]).toMatchObject({
       path: '/Users/demo/proj/src/auth.ts',
       additions: 2,
@@ -332,6 +333,7 @@ describe('parseTraceFile (integration)', () => {
     });
     expect(spans.filter((s) => s.spanKind === 'tool')).toHaveLength(2);
     expect(fileChanges).toHaveLength(2);
+    expect(fileChanges.every(f => f.incompleteDiffstat)).toBe(true);
     expect(events.every((e) => e.agentId === 'main')).toBe(true);
     // unknown future event kept
     expect(events.some((e) => e.kind === 'unknown')).toBe(true);

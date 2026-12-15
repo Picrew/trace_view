@@ -23,6 +23,7 @@
 }
 
 .main {
+  container-type: inline-size;
   grid-area: main;
   display: flex;
   flex-direction: column;
@@ -33,7 +34,7 @@
 
 .right-panel {
   grid-area: right;
-  width: 420px;
+  width: min(420px, 36vw);
   border-left: 1px solid var(--border);
   background: var(--surface);
   display: flex;
@@ -112,4 +113,39 @@
 .quit-btn:hover {
   color: var(--error);
   background: var(--error-tint);
+}
+
+.library-toggle,
+.library-shade {
+  display: none;
+}
+@media (max-width: 1199px) {
+  .app:has(.right-panel) {
+    grid-template-columns: 0 minmax(0, 1fr) auto;
+  }
+  .app:has(.right-panel) .library,
+  .app:has(.right-panel) .statusbar .session-count {
+    display: none;
+  }
+  .app:has(.right-panel) .library-toggle {
+    display: inline-flex;
+    color: var(--accent);
+  }
+  .show-library:has(.right-panel) .library {
+    display: flex;
+    position: fixed;
+    inset: 0 auto 26px 0;
+    width: 300px;
+    z-index: 61;
+  }
+  .app:has(.right-panel) .library-shade {
+    display: block;
+    position: fixed;
+    inset: 0 0 26px;
+    background: rgba(0, 0, 0, 0.32);
+    z-index: 60;
+  }
+}
+.statusbar > span:not(.status-right) {
+  overflow: hidden;
 }

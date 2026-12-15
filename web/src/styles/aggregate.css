@@ -67,13 +67,12 @@
 /* Expanded body: child rows hang off a guide line under the header */
 .aggregate-body {
   position: relative;
-  margin-bottom: 4px;
 }
 .aggregate-body::before {
   content: '';
   position: absolute;
   top: 0;
-  bottom: 6px;
+  bottom: 0;
   left: calc(var(--stream-pad) + var(--gutter) + 6px);
   width: 1px;
   background: var(--border);

@@ -7,7 +7,7 @@ export interface ToolPair {
 
 export type Row =
   | { kind: 'event'; key: string; event: TraceEvent }
-  | { kind: 'tool'; key: string; pair: ToolPair }
+  | { kind: 'tool'; key: string; pair: ToolPair; flat?: boolean }
   | { kind: 'aggregate'; key: string; pairs: ToolPair[] };
 
 /** Aggregate consecutive tool runs longer than this into one collapsible row. */
@@ -23,15 +23,14 @@ export function buildRows(events: TraceEvent[]): Row[] {
 
   const rows: Row[] = [];
   let toolBuffer: ToolPair[] = [];
-  let aggIndex = 0;
 
   const flushTools = () => {
     if (toolBuffer.length === 0) return;
     if (toolBuffer.length >= AGGREGATE_THRESHOLD) {
-      rows.push({ kind: 'aggregate', key: `agg-${aggIndex++}`, pairs: toolBuffer });
+      rows.push({ kind: 'aggregate', key: `agg-${pairKey(toolBuffer[0])}`, pairs: toolBuffer });
     } else {
       for (const pair of toolBuffer) {
-        rows.push({ kind: 'tool', key: pair.call?.id ?? pair.result?.id ?? `t-${rows.length}`, pair });
+        rows.push({ kind: 'tool', key: pairKey(pair), pair });
       }
     }
     toolBuffer = [];
@@ -51,6 +50,24 @@ export function buildRows(events: TraceEvent[]): Row[] {
     rows.push({ kind: 'event', key: e.id, event: e });
   }
   flushTools();
+  return rows;
+}
+
+function pairKey(pair: ToolPair): string {
+  return (pair.call ?? pair.result!).id;
+}
+
+/** Let the same virtualizer measure the group header and each open child.
+ * Later children override the header in rowIndexByEvent. */
+export function expandRows(groups: Row[], expanded: ReadonlySet<string>): Row[] {
+  if (!expanded.size) return groups;
+  const rows: Row[] = [];
+  for (const group of groups) {
+    rows.push(group);
+    if (group.kind === 'aggregate' && expanded.has(group.key)) {
+      for (const pair of group.pairs) rows.push({ kind: 'tool', key: pairKey(pair), pair, flat: true });
+    }
+  }
   return rows;
 }
 

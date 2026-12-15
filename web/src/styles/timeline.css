@@ -25,7 +25,7 @@
 .timeline-hint {
   margin-left: auto;
   font-size: var(--fs-xs);
-  color: var(--ghost);
+  color: var(--subtle);
   white-space: nowrap;
 }
 .timeline-stage {
@@ -87,4 +87,8 @@
 .tt-row.err {
   color: var(--error);
   font-family: var(--sans);
+}
+
+@container (max-width: 640px) {
+  .timeline-hint { display: none; }
 }
