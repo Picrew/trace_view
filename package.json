@@ -1,6 +1,6 @@
 {
   "name": "trace-review",
-  "version": "0.0.23",
+  "version": "0.0.24",
   "description": "Local-first Agent Trace Review — inspect, search and review coding agent traces (Claude Code, Codex, generic JSONL). All data stays local.",
   "type": "module",
   "license": "MIT",
@@ -18,6 +18,7 @@
     "start": "node dist/cli.js",
     "test": "vitest run",
     "test:navigation": "npm run build && node scripts/navigation-check.mjs",
+    "test:harbor": "npm run build && node scripts/harbor-check.mjs",
     "package:mac": "bash scripts/package-macos.sh",
     "test:watch": "vitest",
     "typecheck": "tsc -p tsconfig.server.json --noEmit && tsc -p tsconfig.web.json --noEmit"
