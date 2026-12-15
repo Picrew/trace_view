@@ -12,7 +12,7 @@
 |---|---|
 | **Native App** | macOS 原生应用窗口(AppKit + WKWebView):双击即用,有 Dock 图标和菜单栏;同一 server 期间任意浏览器访问 `127.0.0.1:7860` 亦可,两边共存 |
 | **Providers** | Claude Code(`~/.claude/projects`)、Codex CLI(`~/.codex/sessions` + `archived_sessions`,支持 v0/v1/0.148 三代格式,含压缩的 `.jsonl.zst` 归档)、OpenCode(`~/.local/share/opencode/storage`,session/message/part 三层存储自动聚合)、pi(`~/.pi/agent/sessions`)、Antigravity 桌面客户端与 CLI(`~/.gemini/antigravity/conversations` + `~/.gemini/antigravity-cli/conversations`,SQLite + protobuf 自动解码,含 WAL 与官方标题)、通用 `.jsonl`/`.ndjson`/`.db` 手动导入 |
-| **Harbor** | 从 `+` 主动选择或拖入一个或多个 JSON / JSONL 文件，按 rollout 独立阅读、搜索和管理本地副本 |
+| **Harbor** | 直接点击会话库里的 `Harbor Import` 或拖入一个或多个 JSON / JSONL 文件，按 rollout 独立阅读、搜索和管理本地副本 |
 | **Session Library** | 按来源、标题、项目、文件名和分支过滤，按日期分组。窗口内保留最近 20 个会话的阅读位置、展开项、筛选和搜索状态 |
 | **Trajectory** | 虚拟滚动的完整轨迹:user/assistant/reasoning/tool call+result/system/error/compaction/unknown,连续工具调用自动聚合,可展开 |
 | **Request Boundaries** | 每个 model request 一条分隔线(带模型名与耗时)——看清一个 run 到底拆了多少次真实请求 |
@@ -70,9 +70,13 @@ trace-review [--port 7860] [--no-open]
 npm run dev        # vite(5173,代理 /api)+ tsx watch
 ```
 
+## 导入本地会话
+
+点会话库右上角的 **+**，输入本机文件或目录的绝对路径，按回车或点 **Open**。macOS 应用也可以点 **Choose file or folder…** 直接选择。应用沿用本地文件，自动识别 Claude Code、Codex、OpenCode、pi、Antigravity 和通用轨迹。只找到一条会话时会直接打开。
+
 ## 离线导入 Harbor
 
-点左侧会话库的 **+ → Import Harbor rollouts**，选择或拖入一个或多个 `.json` / `.jsonl` 文件。可以混选两种格式。原来的路径输入框仍用于打开本地会话或目录。
+左侧搜索框下方的 **Harbor Import** 始终可见。直接点击或拖入一个或多个 `.json` / `.jsonl` 文件，可以混选两种格式。已有副本后，点 **Harbor** 名称筛选，点旁边的 **Import** 继续添加。
 
 | 文件内容 | 处理方式 |
 |---|---|
@@ -99,7 +103,7 @@ curl -sS http://127.0.0.1:7860/api/import/harbor \
 ```bash
 npm run test:navigation  # 构建并运行独立的浏览器回归，默认使用 macOS Chrome，可通过 CHROME_PATH 指定路径
 npm run test:harbor      # 浏览器回归，覆盖多选、拖入、去重、跳转和副本移除
-npm test           # 124 个测试(parsers / run-builder / API / UI 渲染 / live tail / 稳定性回归)
+npm test           # 125 个测试(parsers / run-builder / API / UI 渲染 / live tail / 稳定性回归)
 npm run typecheck  # server + web 双 tsconfig
 npx tsx scripts/e2e-check.ts  # 真实浏览器 e2e(需 Chrome)
 node scripts/bench-parse.ts    # 用本机最大的真实 trace 跑解析基准
