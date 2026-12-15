@@ -72,7 +72,7 @@ npm run dev        # vite(5173,代理 /api)+ tsx watch
 测试与检查:
 
 ```bash
-npm test           # 94 个测试(parsers / run-builder / API / UI 渲染 / live tail / 稳定性回归)
+npm test           # 106 个测试(parsers / run-builder / API / UI 渲染 / live tail / 稳定性回归)
 npm run typecheck  # server + web 双 tsconfig
 npx tsx scripts/e2e-check.ts  # 真实浏览器 e2e(需 Chrome)
 node scripts/bench-parse.ts    # 用本机最大的真实 trace 跑解析基准

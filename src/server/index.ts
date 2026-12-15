@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { parse as parseUrl } from 'node:url';
 import type { Server } from 'node:http';
 import { Library, defaultDirs } from './scanner.js';
-import { RunCache, RunWatcher } from './run-cache.js';
+import { RunCache } from './run-cache.js';
 import { parseTraceFile, readEventRaw } from '../core/run-builder.js';
 import { sameSource, sourceStamp } from '../core/source-stamp.js';
 import {
@@ -88,7 +88,7 @@ export function createTraceReviewServer(opts: ServerOptions = {}): Promise<Trace
   dirs.extraDirs = opts.extraDirs ?? [];
 
   const library = new Library(dirs);
-  const cache = new RunCache(6);
+  const cache = new RunCache();
   // Actual bound port — only known after listen(); read by /api/open and CSRF checks.
   const portRef = { value: 0 };
   const openUrl = opts.openUrl ?? launchInBrowser;
@@ -131,6 +131,7 @@ export function createTraceReviewServer(opts: ServerOptions = {}): Promise<Trace
           library,
           cache,
           close() {
+            cache.clear();
             server.close();
           },
         });
@@ -287,7 +288,9 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     const sub = runMatch[2];
     const arg = runMatch[3];
 
+    const compact = url.query.view === 'compact';
     const entry = await loadRun(ctx, runId);
+    if (res.destroyed) return;
     if (!entry) return sendError(res, 404, `Run not found: ${runId} — try refreshing the library`);
     const handle = entry.handle;
 
@@ -298,7 +301,12 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
         fileChanges: handle.parsed.fileChanges,
       });
     }
-    if (sub === 'snapshot') return sendJson(res, 200, runSnapshot(handle));
+    if (sub === 'snapshot') return sendJson(res, 200, runSnapshot(handle, compact));
+    if (sub === 'events' && arg) {
+      const event = eventBySeq(handle, arg);
+      if (!event) return sendError(res, 404, 'Event not found');
+      return sendJson(res, 200, stripForTransport(event));
+    }
     if (sub === 'events') {
       return sendJson(res, 200, { events: handle.parsed.events.map(stripForTransport) });
     }
@@ -318,8 +326,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     }
     if (sub === 'stream') {
       initSse(res);
-      if (!entry.watcher) entry.watcher = new RunWatcher(handle);
-      entry.watcher.addClient(res);
+      entry.watcher.addClient(res, compact);
       // EventSource automatically sends the last delivered id on reconnect.
       // A cursor alone cannot recover resets or edits to existing requests.
       const revision = req.headers['last-event-id'] ?? url.query.revision;
@@ -362,11 +369,11 @@ async function loadRun(ctx: Ctx, runId: string) {
     entry = undefined;
   }
   if (!entry || !sameSource(stamp, entry.handle.diskStamp)) {
-    if (entry?.watcher?.subscriberCount) {
+    if (entry?.watcher.subscriberCount) {
       await entry.watcher.syncNow(stamp);
     } else {
       ctx.cache.delete(runId);
-      entry = ctx.cache.put(await parseTraceFile(summary.filePath, { provider: summary.provider, stamp }));
+      entry = await ctx.cache.load(runId, () => parseTraceFile(summary.filePath, { provider: summary.provider, stamp }));
     }
   }
 

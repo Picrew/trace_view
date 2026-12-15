@@ -8,7 +8,9 @@ import { buildDerived, parseTraceFile } from '../core/run-builder.js';
 import { isZstdPath, OVERLAP_BYTES } from '../core/reader.js';
 import { fileStamp, sameSource, sourceStamp, type SourceStamp } from '../core/source-stamp.js';
 import type { TraceEvent } from '../core/schema.js';
-import { runSnapshot, stripForTransport } from './api.js';
+import { truncate } from '../core/util.js';
+import { estimateEvents } from './event-size.js';
+import { runSnapshot, stripForTransport, transportEvents } from './api.js';
 
 /**
  * Watches an active trace file and pushes incremental unified events to SSE
@@ -16,7 +18,7 @@ import { runSnapshot, stripForTransport } from './api.js';
  * `reset` and re-parses from byte 0).
  */
 export class RunWatcher {
-  private clients = new Set<ServerResponse>();
+  private clients = new Map<ServerResponse, boolean>();
   private watcher: import('node:fs').FSWatcher | null = null;
   private walWatcher: import('node:fs').FSWatcher | null = null;
   private pollTimer: NodeJS.Timeout | null = null;
@@ -24,23 +26,29 @@ export class RunWatcher {
   private heartbeat: NodeJS.Timeout | null = null;
   private reading: Promise<void> | null = null;
 
-  constructor(private handle: ParseHandle) {}
+  constructor(
+    private handle: ParseHandle,
+    private onChange: (appended?: TraceEvent[]) => void,
+    private onIdle: () => void,
+  ) {}
 
   get subscriberCount(): number {
     return this.clients.size;
   }
 
-  addClient(res: ServerResponse): void {
-    this.clients.add(res);
+  addClient(res: ServerResponse, compact = false): void {
+    this.clients.set(res, compact);
     const remove = () => {
-      this.clients.delete(res);
-      if (!this.clients.size) this.pauseIdle();
+      if (this.clients.delete(res) && !this.clients.size) {
+        this.pauseIdle();
+        this.onIdle();
+      }
     };
     res.once('close', remove);
     res.once('error', remove);
     if (this.clients.size === 1) {
       this.start();
-      this.heartbeat = setInterval(() => this.writeAll(': ping\n\n'), 15_000);
+      this.heartbeat = setInterval(() => this.broadcast(() => ': ping\n\n'), 15_000);
       this.heartbeat.unref();
       this.scheduleRead();
     }
@@ -154,7 +162,7 @@ export class RunWatcher {
             timestampMs: undefined,
             source: { provider: handle.adapter.id, rawType: 'broken-line' },
             loc,
-            note: line.slice(0, 200),
+            note: truncate(line, 200).text,
           });
           continue;
         }
@@ -182,9 +190,10 @@ export class RunWatcher {
         }
       }
 
-      this.writeAll(this.frame({
+      this.onChange(newEvents);
+      this.broadcast((compact) => this.frame({
         type: 'batch',
-        events: newEvents.map(stripForTransport),
+        events: transportEvents(newEvents, compact),
         ...(updatedEvents.length > 0 ? { updatedEvents: updatedEvents.map(stripForTransport) } : {}),
         ...this.payload(),
       }));
@@ -230,7 +239,8 @@ export class RunWatcher {
       this.watcher?.close();
       this.start();
     }
-    this.writeAll(this.frame({ type: 'reset', ...runSnapshot(fresh) }));
+    this.onChange();
+    this.broadcast((compact) => this.frame({ type: 'reset', ...runSnapshot(fresh, compact) }));
   }
 
   private payload() {
@@ -246,15 +256,20 @@ export class RunWatcher {
   }
 
   sendSnapshot(res: ServerResponse): void {
-    res.write(this.frame({ type: 'reset', ...runSnapshot(this.handle) }));
+    res.write(this.frame({ type: 'reset', ...runSnapshot(this.handle, this.clients.get(res)) }));
   }
 
   sendDelta(res: ServerResponse, events: TraceEvent[]): void {
-    res.write(this.frame({ type: 'batch', events: events.map(stripForTransport), ...this.payload() }));
+    res.write(this.frame({ type: 'batch', events: transportEvents(events, !!this.clients.get(res)), ...this.payload() }));
   }
 
-  private writeAll(frame: string): void {
-    for (const response of this.clients) response.write(frame);
+  private broadcast(build: (compact: boolean) => string): void {
+    // Serialize at most once per format, and only for connected clients.
+    let compactFrame: string | undefined;
+    let fullFrame: string | undefined;
+    for (const [response, compact] of this.clients) {
+      response.write(compact ? (compactFrame ??= build(true)) : (fullFrame ??= build(false)));
+    }
   }
 
   /** Pause watchers/timers when the last subscriber disconnects (restartable on reconnect). */
@@ -273,51 +288,88 @@ export class RunWatcher {
 
   stop(): void {
     this.pauseIdle();
-    for (const response of this.clients) response.end();
+    for (const response of this.clients.keys()) response.end();
     this.clients.clear();
   }
 }
 
 export interface CacheEntry {
   handle: ParseHandle;
-  watcher: RunWatcher | null;
-  lastAccess: number;
+  watcher: RunWatcher;
+  estimatedBytes: number;
+  expiry: NodeJS.Timeout;
 }
 
-/** LRU cache of fully parsed runs. Evicts idle entries without SSE subscribers. */
+function estimateRun(handle: ParseHandle): number {
+  return (handle.virtualRaw?.byteLength ?? 0) + estimateEvents(handle.parsed.events);
+}
+
+/** Soft LRU limits. Protect live streams and the run being opened, including
+ * a single oversized trace. Idle handles also expire without further traffic. */
 export class RunCache {
   private entries = new Map<string, CacheEntry>();
+  private pending = new Map<string, Promise<CacheEntry>>();
 
-  constructor(private maxEntries = 6) {}
+  constructor(private maxEntries = 6, private maxBytes = 128 * 1024 * 1024, private idleMs = 5 * 60_000) {}
 
   get(runId: string): CacheEntry | undefined {
     const entry = this.entries.get(runId);
-    if (entry) entry.lastAccess = Date.now();
+    if (entry) {
+      this.entries.delete(runId);
+      this.entries.set(runId, entry);
+      entry.expiry.refresh();
+    }
     return entry;
   }
 
   delete(runId: string): void {
-    this.entries.get(runId)?.watcher?.stop();
+    const entry = this.entries.get(runId);
+    if (!entry) return;
     this.entries.delete(runId);
+    clearTimeout(entry.expiry);
+    entry.watcher.stop();
+  }
+
+  clear(): void {
+    for (const id of this.entries.keys()) this.delete(id);
+  }
+
+  load(runId: string, parse: () => Promise<ParseHandle>): Promise<CacheEntry> {
+    const pending = this.pending.get(runId);
+    if (pending) return pending;
+    const loading = parse().then((handle) => this.put(handle)).finally(() => this.pending.delete(runId));
+    this.pending.set(runId, loading);
+    return loading;
   }
 
   put(handle: ParseHandle): CacheEntry {
-    const existing = this.entries.get(handle.parsed.run.id);
-    // Another HTTP request may have populated the cache while parsing.
-    // Never detach a live watcher from its handle.
+    const id = handle.parsed.run.id;
+    const existing = this.get(id);
     if (existing) return existing;
-    const entry: CacheEntry = { handle, watcher: null, lastAccess: Date.now() };
-    this.entries.set(handle.parsed.run.id, entry);
-    this.evictIfNeeded();
+
+    const watcher = new RunWatcher(handle, (appended) => {
+      entry.estimatedBytes = appended ? entry.estimatedBytes + estimateEvents(appended) : estimateRun(handle);
+      this.trim();
+    }, () => {
+      entry.expiry.refresh();
+      this.trim();
+    });
+    const expiry = setTimeout(() => {
+      if (!watcher.subscriberCount) this.delete(id);
+    }, this.idleMs).unref();
+    const entry = { handle, watcher, estimatedBytes: estimateRun(handle), expiry };
+    this.entries.set(id, entry);
+    this.trim(entry);
     return entry;
   }
 
-  private evictIfNeeded(): void {
-    if (this.entries.size <= this.maxEntries) return;
-    const sorted = [...this.entries.entries()].sort((a, b) => a[1].lastAccess - b[1].lastAccess);
-    for (const [id, entry] of sorted) {
-      if (this.entries.size <= this.maxEntries) break;
-      if (entry.watcher && entry.watcher.subscriberCount > 0) continue; // busy live tail
+  private trim(opening?: CacheEntry): void {
+    let bytes = 0;
+    for (const entry of this.entries.values()) bytes += entry.estimatedBytes;
+    for (const [id, entry] of this.entries) {
+      if (this.entries.size <= this.maxEntries && bytes <= this.maxBytes) break;
+      if (entry === opening || entry.watcher.subscriberCount) continue;
+      bytes -= entry.estimatedBytes;
       this.delete(id);
     }
   }

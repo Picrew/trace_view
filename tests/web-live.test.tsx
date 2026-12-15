@@ -4,13 +4,13 @@
  * simulated batch must append events and refresh run metadata without a
  * reload, and a reset must replace pending batches.
  */
-import { describe, expect, it, beforeAll, afterAll } from 'vitest';
+import { describe, expect, it, beforeAll, afterAll, vi } from 'vitest';
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseTraceFile } from '../src/core/run-builder.js';
-import { mergeBatches } from '../web/src/api.js';
+import { mergeBatches, openStream } from '../web/src/api.js';
 import { stripForTransport } from '../src/server/api.js';
 import type { TraceEvent } from '../src/core/schema.js';
 
@@ -46,7 +46,7 @@ async function waitFor(cond: () => boolean, timeout = 5000): Promise<void> {
 class MockEventSource {
   static instances: MockEventSource[] = [];
   url: string;
-  onmessage: ((ev: { data: string }) => void) | null = null;
+  onmessage: ((ev: { data: string; lastEventId?: string }) => void) | null = null;
   closed = false;
   constructor(url: string) {
     this.url = url;
@@ -83,7 +83,7 @@ describe('live tail (SSE client)', () => {
           lastScan: 0,
         });
       }
-      if (u === `/api/runs/${liveRun.id}/snapshot`) {
+      if (u === `/api/runs/${liveRun.id}/snapshot?view=compact`) {
         snapshots++;
         return json({ ...handle.parsed, run: liveRun, revision: handle.revision, events: handle.parsed.events.map(stripForTransport) });
       }
@@ -195,4 +195,40 @@ describe('live tail (SSE client)', () => {
     await waitFor(() => count() === '1/2');
     expect(searchCursors).toEqual([-1, 1]);
   });
+});
+
+it('keeps short switches live, flushes pending events before sleep and resumes at the last revision', () => {
+  vi.useFakeTimers();
+  let visibility: DocumentVisibilityState = 'visible';
+  const original = globalThis.EventSource;
+  const change = (state: DocumentVisibilityState) => {
+    visibility = state;
+    document.dispatchEvent(new Event('visibilitychange'));
+  };
+  const state = vi.spyOn(document, 'visibilityState', 'get').mockImplementation(() => visibility);
+  globalThis.EventSource = MockEventSource as unknown as typeof EventSource;
+  const batches = vi.fn();
+  const stop = openStream('test', 'initial', batches, vi.fn());
+  try {
+    const stream = MockEventSource.instances.at(-1)!;
+    change('hidden');
+    vi.advanceTimersByTime(20_000);
+    change('visible');
+    vi.advanceTimersByTime(20_000);
+    expect(stream.closed).toBe(false);
+    change('hidden');
+    vi.advanceTimersByTime(29_950);
+    const frame = { type: 'batch', events: [] };
+    stream.onmessage?.({ data: JSON.stringify(frame), lastEventId: 'latest' });
+    vi.advanceTimersByTime(50);
+    expect(stream.closed).toBe(true);
+    expect(batches).toHaveBeenCalledWith([frame]);
+    change('visible');
+    expect(MockEventSource.instances.at(-1)!.url).toContain('revision=latest&view=compact');
+  } finally {
+    stop();
+    globalThis.EventSource = original;
+    state.mockRestore();
+    vi.useRealTimers();
+  }
 });

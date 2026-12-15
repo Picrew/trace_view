@@ -1,4 +1,5 @@
-import { useMemo, useState } from 'react';
+import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useVirtualizer } from '@tanstack/react-virtual';
 import type { SessionSummary } from '../types.js';
 import { PROVIDER_LABEL, dateGroup, fmtBytes, fmtDuration, fmtTokens, relativeTime } from '../format.js';
 import { IconPlus, IconRefresh, IconSearch } from './Icons.js';
@@ -13,7 +14,11 @@ const PROVIDER_ABBR: Record<string, string> = {
   generic: 'GX',
 };
 
-export function SessionLibrary({
+// One fixed three-line row, plus a sticky heading at each date boundary.
+const ROW_HEIGHT = 74;
+const HEADER_HEIGHT = 35;
+
+export const SessionLibrary = memo(function SessionLibrary({
   sessions,
   selectedId,
   onSelect,
@@ -62,16 +67,36 @@ export function SessionLibrary({
     ];
   }, [counts]);
 
-  const grouped = useMemo(() => {
-    const groups: Array<{ label: string; items: SessionSummary[] }> = [];
-    for (const s of filtered) {
-      const label = dateGroup(s.mtimeMs);
-      const last = groups[groups.length - 1];
-      if (last && last.label === label) last.items.push(s);
-      else groups.push({ label, items: [s] });
-    }
-    return groups;
+  const { groups, starts } = useMemo(() => {
+    const groups: Array<{ label: string; start: number; count: number }> = [];
+    const starts = new Set<number>();
+    filtered.forEach((session, index) => {
+      const label = dateGroup(session.mtimeMs);
+      const last = groups.at(-1);
+      if (last?.label === label) last.count++;
+      else {
+        starts.add(index);
+        groups.push({ label, start: index, count: 1 });
+      }
+    });
+    return { groups, starts };
   }, [filtered]);
+
+  const listRef = useRef<HTMLDivElement>(null);
+  const list = useVirtualizer({
+    count: filtered.length,
+    getScrollElement: () => listRef.current,
+    getItemKey: useCallback((i: number) => filtered[i].id, [filtered]),
+    estimateSize: (i) => ROW_HEIGHT + (starts.has(i) ? HEADER_HEIGHT : 0),
+    initialRect: { width: 300, height: 720 },
+    overscan: 8,
+  });
+  const visible = list.getVirtualItems();
+  const first = visible[0]?.index ?? 0;
+  const end = (visible.at(-1)?.index ?? -1) + 1;
+  useLayoutEffect(() => {
+    if (listRef.current) listRef.current.scrollTop = 0;
+  }, [filter, providerFilter]);
 
   const toggleProvider = (p: string) => {
     setProviderFilter((prev) => {
@@ -151,24 +176,43 @@ export function SessionLibrary({
         ))}
       </div>
 
-      <div className="library-list">
-        {grouped.length === 0 && <div className="library-empty">No sessions match.</div>}
-        {grouped.map((g) => (
-          <div key={g.label} className="library-group">
-            <div className="group-label">{g.label}</div>
-            {g.items.map((s) => (
-              <SessionItem key={s.id} s={s} active={s.id === selectedId} onSelect={onSelect} />
-            ))}
-          </div>
-        ))}
+      <div className="library-list" ref={listRef}>
+        {groups.length === 0 && <div className="library-empty">No sessions match.</div>}
+        {groups.map(({ label, start, count }) => {
+          const from = Math.max(first, start);
+          const to = Math.min(end, start + count);
+          // Keep native sticky headers and the exact scroll extent. Only
+          // visible sessions (plus overscan) need DOM nodes and animations.
+          return (
+            <div key={label} className="library-group" style={{ height: HEADER_HEIGHT + count * ROW_HEIGHT }}>
+              <div className="group-label" style={{ height: HEADER_HEIGHT }}>{label}</div>
+              {from < to && (
+                <div style={{ paddingTop: (from - start) * ROW_HEIGHT }}>
+                  {filtered.slice(from, to).map((s) => (
+                    <SessionItem key={s.id} s={s} active={s.id === selectedId} onSelect={onSelect} />
+                  ))}
+                </div>
+              )}
+            </div>
+          );
+        })}
       </div>
     </div>
   );
-}
+});
 
-function SessionItem({ s, active, onSelect }: { s: SessionSummary; active: boolean; onSelect: (id: string) => void }): JSX.Element {
+const SessionItem = memo(function SessionItem({ s, active, onSelect }: {
+  s: SessionSummary;
+  active: boolean;
+  onSelect: (id: string) => void;
+}): JSX.Element {
   return (
-    <button className={`session-item ${active ? 'active' : ''}`} aria-current={active ? 'true' : undefined} onClick={() => onSelect(s.id)}>
+    <button
+      style={{ height: ROW_HEIGHT - 1 }}
+      className={`session-item ${active ? 'active' : ''}`}
+      aria-current={active ? 'true' : undefined}
+      onClick={() => onSelect(s.id)}
+    >
       <div className="session-title-line">
         {s.live && <span className="live-dot" title="Modified recently — possibly still running" />}
         <span className="session-title">{s.title}</span>
@@ -196,4 +240,4 @@ function SessionItem({ s, active, onSelect }: { s: SessionSummary; active: boole
       </div>
     </button>
   );
-}
+});

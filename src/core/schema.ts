@@ -121,6 +121,8 @@ export interface ReasoningEvent extends BaseEvent {
 
 export interface ToolCallEvent extends BaseEvent {
   kind: 'tool_call';
+  /** Compact API responses load the payload only when expanded. */
+  detailsDeferred?: boolean;
   /** Provider-native call id (toolu_* / call_*). Links call ↔ result. */
   callId: string;
   toolName: string;
@@ -160,6 +162,8 @@ export interface StructuredPatch {
 
 export interface ToolResultEvent extends BaseEvent {
   kind: 'tool_result';
+  /** Compact API responses load the payload only when expanded. */
+  detailsDeferred?: boolean;
   callId: string;
   toolName?: string;
   isError?: boolean;

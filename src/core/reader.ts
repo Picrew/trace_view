@@ -127,34 +127,29 @@ export async function* readJsonlLines(
   filePath: string,
   opts: { requireCompleteLastLine?: boolean } = {},
 ): AsyncGenerator<RawLine> {
-  let buffer = Buffer.alloc(0);
-  let bufferStart = 0; // absolute byte offset of buffer[0]
-  let scanned = 0; // consumed position within buffer
+  // Most lines fit in one chunk. Collect only straddling lines and join
+  // them once, even when a single JSON record spans many MiB.
+  const parts: Buffer[] = [];
+  let offset = 0;
   for await (const chunk of readChunks(filePath)) {
-    buffer = Buffer.concat([buffer.subarray(scanned), chunk]);
-    bufferStart += scanned;
-    scanned = 0;
-    let idx: number;
-    while ((idx = buffer.indexOf(0x0a, scanned)) !== -1) {
-      yield {
-        offset: bufferStart + scanned,
-        length: idx - scanned,
-        text: buffer.subarray(scanned, idx).toString('utf8'),
-        terminated: true,
-      };
-      scanned = idx + 1;
+    let start = 0;
+    let nl: number;
+    while ((nl = chunk.indexOf(0x0a, start)) !== -1) {
+      let line = chunk.subarray(start, nl);
+      if (parts.length) {
+        parts.push(line);
+        line = Buffer.concat(parts);
+        parts.length = 0;
+      }
+      yield { offset, length: line.length, text: line.toString('utf8'), terminated: true };
+      offset += line.length + 1;
+      start = nl + 1;
     }
+    if (start < chunk.length) parts.push(chunk.subarray(start));
   }
-  if (scanned < buffer.length) {
-    const rest = buffer.subarray(scanned);
-    if (opts.requireCompleteLastLine !== true) {
-      yield {
-        offset: bufferStart + scanned,
-        length: rest.length,
-        text: rest.toString('utf8'),
-        terminated: false,
-      };
-    }
+  if (parts.length && !opts.requireCompleteLastLine) {
+    const line = parts.length === 1 ? parts[0] : Buffer.concat(parts);
+    yield { offset, length: line.length, text: line.toString('utf8'), terminated: false };
   }
 }
 
@@ -216,7 +211,7 @@ export async function readTailLines(
     raw = (await readZstdTail(filePath, bytes)).toString('utf8');
   } else {
     const size = (await stat(filePath)).size;
-    raw = await readSlice(filePath, Math.max(0, size - bytes), bytes);
+    raw = await readSlice(filePath, Math.max(0, size - bytes), Math.min(bytes, size));
   }
   const lines: unknown[] = [];
   let lastTimestamp: string | undefined;

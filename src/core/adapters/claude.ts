@@ -736,7 +736,7 @@ function isSafeHttpUrl(url: string): boolean {
 
 function maybeTruncateInput(input: unknown, ctx: ParseCtx): unknown {
   if (typeof input === 'string' && input.length > ctx.outputLimit) {
-    return input.slice(0, ctx.outputLimit);
+    return truncate(input, ctx.outputLimit).text;
   }
   return input;
 }

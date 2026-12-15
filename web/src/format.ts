@@ -48,6 +48,8 @@ export function relativeTime(ms: number): string {
   return new Date(ms).toLocaleDateString();
 }
 
+const monthYear = new Intl.DateTimeFormat([], { year: 'numeric', month: 'long' });
+
 export function dateGroup(ms: number): string {
   const d = new Date(ms);
   const today = new Date();
@@ -58,7 +60,7 @@ export function dateGroup(ms: number): string {
   if (isSameDay(d, yesterday)) return 'Yesterday';
   if (today.getTime() - ms < 7 * 86_400_000) return 'Previous 7 days';
   if (today.getTime() - ms < 30 * 86_400_000) return 'Previous 30 days';
-  return d.toLocaleDateString([], { year: 'numeric', month: 'long' });
+  return monthYear.format(d);
 }
 
 export const PROVIDER_LABEL: Record<string, string> = {

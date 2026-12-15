@@ -144,6 +144,8 @@
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overflow-anchor: none;
+  scroll-padding-top: 35px;
   padding: 0 8px 12px;
 }
 .library-empty {
@@ -173,7 +175,7 @@
   width: 100%;
   text-align: left;
   padding: 8px;
-  margin: 1px 0;
+  margin: 0 0 1px;
   border-radius: var(--r-sm);
   transition: background-color 80ms ease;
 }
