@@ -46,6 +46,10 @@ try {
   const streams = [];
   page.on('pageerror', err => errors.push(String(err)));
   page.on('request', req => { if (req.url().includes('/stream?')) streams.push(req.url()); });
+  // Exercise Copy without touching the user's clipboard.
+  await page.evaluateOnNewDocument(() => {
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText: async value => { window.lastCopy = value; } } });
+  });
   await page.setViewport({ width: 1280, height: 840 });
   await page.goto('http://127.0.0.1:' + server.port);
   const toggle = '.library-actions button[aria-expanded]';
@@ -56,13 +60,37 @@ try {
   assert.equal(await page.$('.provider-chip.provider-harbor'), null);
   assert.equal(await page.$('.session-item'), null);
   await shot('choose');
-  const picking = page.waitForFileChooser();
+  const dialog = 'dialog.harbor-guide[open]';
+  const choose = dialog + ' .guide-choose';
   await page.click(entry);
+  await page.waitForSelector(dialog, { visible: true });
+  assert.match(await page.$eval(dialog, el => el.textContent), /result.json.*agent\/trajectory.json/);
+  await shot('guide');
+  const samples = ['agent/trajectory.json', 'trajectory.native.json', 'rollouts.jsonl'];
+  for (const [index, fileName] of samples.entries()) {
+    await page.click(`${dialog} .guide-examples button:nth-child(${index + 1})`);
+    const sample = await readFile(join('docs/harbor', fileName), 'utf8');
+    assert.equal(await page.$eval(dialog + ' pre', el => el.textContent), sample.trimEnd());
+    await page.click(dialog + ' .copy-btn');
+    assert.equal(await page.evaluate(() => window.lastCopy), sample);
+  }
+  await shot('guide-jsonl');
+  assert.equal(await page.$('.session-item'), null);
+  await page.keyboard.press('Escape');
+  await page.waitForSelector(dialog, { hidden: true });
+  assert.equal(await page.$eval(entry, el => el === document.activeElement), true);
+  await page.click(entry);
+  await page.click('[aria-label="Close import guide"]');
+  assert.equal(await page.$(dialog), null);
+  await page.click(entry);
+  const picking = page.waitForFileChooser();
+  await page.click(choose);
   const chooser = await picking;
   assert.equal(chooser.isMultiple(), true);
   await chooser.accept([file, batch]);
   await page.waitForSelector('.tool-header');
   await page.waitForSelector('.harbor-issue');
+  assert.equal(await page.$(dialog), null);
   assert.match(await page.$eval('.harbor-report', el => el.textContent), /3 added.*1 skipped.*Line 2/);
   assert.equal(await page.$$eval('.session-item', els => els.length), 3);
   assert.equal(await page.$('.live-badge'), null);
@@ -79,15 +107,34 @@ try {
   await shot('narrow');
   console.log('PASS multiple files, partial success, raw step, offline mode, compact layout');
   assert.equal(await page.$eval('.provider-chip.provider-harbor .chip-count', el => el.textContent), '3');
-  const repeat = page.waitForFileChooser();
   await page.click(entry);
+  await page.waitForSelector(dialog, { visible: true });
+  await shot('guide-compact');
+  const repeat = page.waitForFileChooser();
+  await page.click(choose);
   await (await repeat).cancel();
+  assert(await page.$(dialog));
+  await page.setViewport({ width: 400, height: 440 });
+  await page.waitForFunction(() => {
+    const d = document.querySelector('dialog[open]');
+    const btn = d.querySelector('.guide-choose').getBoundingClientRect();
+    const body = d.querySelector('.guide-body');
+    return btn.bottom <= innerHeight && btn.right <= innerWidth && body.scrollWidth <= body.clientWidth;
+  });
+  await shot('guide-small');
+  await page.setViewport({ width: 960, height: 600 });
+  console.log('PASS offline guide, example previews, copy, keyboard dismissal, focus return, cancel and small viewport');
   assert.equal(await page.$eval('.provider-chip.provider-harbor', el => el.ariaPressed), 'true');
-  await page.$eval('.harbor-import', (el, json) => {
+  const drop = (target, json) => page.$eval(target, (el, json) => {
     const data = new DataTransfer();
     data.items.add(new File([json], 'renamed.json'));
     el.dispatchEvent(new DragEvent('drop', { bubbles: true, dataTransfer: data }));
-  }, JSON.stringify(fixture));
+  }, json);
+  await drop(dialog, JSON.stringify(fixture));
+  await page.waitForFunction(() => document.querySelector('.harbor-report')?.textContent.includes('1 already here'));
+  assert.equal(await page.$(dialog), null);
+  await page.click('[aria-label="Dismiss import results"]');
+  await drop('.harbor-import', JSON.stringify(fixture));
   await page.waitForFunction(() => document.querySelector('.harbor-report')?.textContent.includes('1 already here'));
   await page.click('[aria-label="Dismiss import results"]');
   assert.equal(await page.$('.harbor-report'), null);
