@@ -36,6 +36,7 @@
 
   /* Semantic hues (soft, desaturated) */
   --accent: #7b9be0;
+  --accent-text: #a3bdf2;
   --model: #7b9be0;
   --tool: #d0a35c;
   --edit: #7fb88a;

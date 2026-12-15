@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { mkdtemp, writeFile, rm, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import puppeteer from 'puppeteer-core';
 
 const home = await mkdtemp(join(tmpdir(), 'harbor-ui-'));
@@ -49,12 +49,15 @@ try {
   await page.setViewport({ width: 1280, height: 840 });
   await page.goto('http://127.0.0.1:' + server.port);
   const toggle = '.library-actions button[aria-expanded]';
-  await page.click(toggle);
-  await page.waitForSelector('.harbor-drop');
+  const entry = '.provider-chips [aria-label="Import Harbor rollouts"]';
+  await page.waitForSelector(entry, { visible: true });
+  assert.match(await page.$eval(entry, el => el.textContent), /Harbor.*Import/);
+  assert.equal(await page.$('.import-box'), null);
+  assert.equal(await page.$('.provider-chip.provider-harbor'), null);
   assert.equal(await page.$('.session-item'), null);
   await shot('choose');
   const picking = page.waitForFileChooser();
-  await page.click('.harbor-drop');
+  await page.click(entry);
   const chooser = await picking;
   assert.equal(chooser.isMultiple(), true);
   await chooser.accept([file, batch]);
@@ -75,12 +78,19 @@ try {
   await page.waitForSelector('.session-item', { visible: true });
   await shot('narrow');
   console.log('PASS multiple files, partial success, raw step, offline mode, compact layout');
-  await page.$eval('.harbor-drop', (el, json) => {
+  assert.equal(await page.$eval('.provider-chip.provider-harbor .chip-count', el => el.textContent), '3');
+  const repeat = page.waitForFileChooser();
+  await page.click(entry);
+  await (await repeat).cancel();
+  assert.equal(await page.$eval('.provider-chip.provider-harbor', el => el.ariaPressed), 'true');
+  await page.$eval('.harbor-import', (el, json) => {
     const data = new DataTransfer();
     data.items.add(new File([json], 'renamed.json'));
     el.dispatchEvent(new DragEvent('drop', { bubbles: true, dataTransfer: data }));
   }, JSON.stringify(fixture));
   await page.waitForFunction(() => document.querySelector('.harbor-report')?.textContent.includes('1 already here'));
+  await page.click('[aria-label="Dismiss import results"]');
+  assert.equal(await page.$('.harbor-report'), null);
   await page.reload();
   await page.waitForSelector('.tool-header');
   await page.click('.provider-chip.provider-harbor');
@@ -106,8 +116,38 @@ try {
   await page.waitForFunction(() => !document.querySelector('.session-item'));
   assert.equal(await readFile(file, 'utf8'), JSON.stringify(fixture, null, 2));
   assert.deepEqual(streams, []);
+  assert.match(await page.$eval(entry, el => el.textContent), /Harbor.*Import/);
+  console.log('PASS repeat picker, cancel, drop, dedupe, reload, scoped removal and empty Harbor entry');
+
+  const pathInput = '.import-path input';
+  await page.click(toggle);
+  await page.waitForSelector(pathInput);
+  assert.equal(await page.$('.import-box .harbor-drop'), null);
+  assert.equal(await page.$eval(pathInput, el => el === document.activeElement), true);
+  await page.keyboard.press('Escape');
+  assert.equal(await page.$('.import-box'), null);
+  assert.equal(await page.$eval(toggle, el => el === document.activeElement), true);
+
+  await page.click(toggle);
+  await page.type(pathInput, join(home, 'missing.jsonl'));
+  await page.keyboard.press('Enter');
+  await page.waitForSelector('.import-error');
+  await page.$eval(pathInput, el => el.select());
+  await page.keyboard.type(resolve('tests/fixtures/claude-basic.jsonl'));
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => document.querySelector('.run-provider')?.textContent === 'Claude Code');
+  await page.click('.provider-chip.provider-claude-code');
+  await page.type('[aria-label="Search sessions"]', 'no-match');
+  await page.click(toggle);
+  await page.type(pathInput, resolve('tests/fixtures/codex-basic.jsonl'));
+  await page.click('.import-path button');
+  await page.waitForFunction(() => document.querySelector('.run-provider')?.textContent === 'Codex');
+  await page.waitForSelector('.session-item.active .provider-codex');
+  assert.equal(await page.$$eval('.session-item', els => els.length), 2);
+  assert.equal(await page.$('.provider-chip.provider-harbor'), null);
+  assert.equal(await page.$eval('[aria-label="Search sessions"]', el => el.value), '');
   assert.deepEqual(errors, []);
-  console.log('PASS drag and drop, dedupe, reload, reward 0, scoped removal and original preservation');
+  console.log('PASS universal +, keyboard, failed import retry, Claude Code and Codex with previous filters cleared');
 } catch (err) {
   if (page) await shot('failure');
   throw err;

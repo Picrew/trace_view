@@ -1,8 +1,11 @@
-import { useRef, useState } from 'react';
+import { useRef, useState, type ReactNode } from 'react';
+import { IconClose } from './Icons.js';
 import { api } from '../api.js';
 import type { HarborImportResult, SessionSummary } from '../types.js';
 
-export function HarborImport({ onComplete, onBusy }: {
+export function HarborImport({ children, busy, onComplete, onBusy }: {
+  children: ReactNode;
+  busy: boolean;
   onComplete: (id: string) => void;
   onBusy: (busy: boolean) => void;
 }): JSX.Element {
@@ -12,7 +15,7 @@ export function HarborImport({ onComplete, onBusy }: {
   const [reports, setReports] = useState<HarborImportResult[]>([]);
 
   async function importFiles(files: File[]) {
-    if (!files.length || progress) return;
+    if (!files.length || busy) return;
     onBusy(true);
     setReports([]);
     const results: HarborImportResult[] = [];
@@ -35,7 +38,7 @@ export function HarborImport({ onComplete, onBusy }: {
 
   const count = (key: 'imported' | 'duplicates' | 'skipped') => reports.reduce((n, report) => n + report[key], 0);
   return (
-    <div className="harbor-import">
+    <>
       <input
         ref={picker} type="file" multiple hidden accept=".json,.jsonl" aria-label="Harbor JSON or JSONL files"
         onChange={e => {
@@ -43,10 +46,8 @@ export function HarborImport({ onComplete, onBusy }: {
           e.target.value = '';
         }}
       />
-      <button
-        className={`harbor-drop ${dragging ? 'over' : ''}`}
-        disabled={!!progress}
-        onClick={() => picker.current?.click()}
+      <div
+        className={`harbor-import ${dragging ? 'over' : ''}`}
         onDragOver={e => { e.preventDefault(); setDragging(true); }}
         onDragLeave={() => setDragging(false)}
         onDrop={e => {
@@ -55,12 +56,24 @@ export function HarborImport({ onComplete, onBusy }: {
           void importFiles(Array.from(e.dataTransfer.files));
         }}
       >
-        <strong>{progress ? 'Importing Harbor rollouts…' : 'Import Harbor rollouts'}</strong>
-        <span>{progress || 'Choose or drop one or more JSON / JSONL files'}</span>
-      </button>
-      <div className="import-hint">Saved locally in ~/.trace-review/harbor. Originals stay unchanged.</div>
+        {children}
+        <button
+          className={children ? 'harbor-drop' : 'harbor-drop provider-harbor'}
+          aria-label="Import Harbor rollouts"
+          title="Choose or drop Harbor JSON / JSONL files. Local copies only."
+          disabled={busy}
+          onClick={() => picker.current?.click()}
+        >
+          {!children && <><span className="provider-dot" />Harbor</>}
+          <span className="harbor-action">Import</span>
+        </button>
+      </div>
+      {progress && <div className="harbor-report" role="status">Importing {progress}</div>}
       {reports.length > 0 && (
         <div className="harbor-report" role="status">
+          <button className="icon-btn" aria-label="Dismiss import results" onClick={() => setReports([])}>
+            <IconClose size={12} />
+          </button>
           {count('imported')} added · {count('duplicates')} already here · {count('skipped')} skipped
           {reports.map((report, i) => report.issues.length > 0 && (
             <div className="harbor-issue" key={i}>
@@ -70,7 +83,7 @@ export function HarborImport({ onComplete, onBusy }: {
           ))}
         </div>
       )}
-    </div>
+    </>
   );
 }
 

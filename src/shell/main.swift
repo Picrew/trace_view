@@ -350,6 +350,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ucc.addUserScript(WKUserScript(
             source: clipboardFallbackJS,
             injectionTime: .atDocumentEnd, forMainFrameOnly: true))
+        ucc.addScriptMessageHandler(TracePathPicker(), contentWorld: .page, name: "chooseTrace")
         config.userContentController = ucc
 
         let wv = WKWebView(frame: content.bounds, configuration: config)
@@ -454,6 +455,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func reloadPage(_ sender: Any?) {
         guard let wv = webView, wv.url != nil else { return }
         wv.reload()
+    }
+}
+
+// General imports use the original path so the server can keep watching live files.
+private final class TracePathPicker: NSObject, WKScriptMessageHandlerWithReply {
+    func userContentController(_ userContentController: WKUserContentController,
+                               didReceive message: WKScriptMessage,
+                               replyHandler: @escaping (Any?, String?) -> Void) {
+        let origin = message.frameInfo.securityOrigin
+        guard message.frameInfo.isMainFrame, origin.protocol == kBaseURL.scheme,
+              origin.host == kBaseURL.host, origin.port == kBaseURL.port,
+              let window = message.webView?.window else {
+            replyHandler(nil, "Open Trace Review to choose a path.")
+            return
+        }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowedContentTypes = ["jsonl", "ndjson", "json", "zst", "db"].compactMap { UTType(filenameExtension: $0) }
+        panel.prompt = "Import"
+        panel.message = "Choose a local trace or a folder of traces to open in place."
+        panel.beginSheetModal(for: window) { result in
+            replyHandler(result == .OK ? panel.url?.path : nil, nil)
+        }
     }
 }
 

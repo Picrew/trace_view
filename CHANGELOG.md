@@ -4,6 +4,14 @@ All notable changes to Trace Review. 每个版本的完整发布说明见 [`docs
 
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/);`0.0.x` 阶段属于早期开发,接口与存储格式可能变动。
 
+## [0.0.25] — 2026-12-15
+
+### Changed
+- 会话库始终显示 Harbor 导入入口。首次点击即可选择文件，导入后可分别点击 Harbor 筛选和 Import 继续添加。
+- `+` 统一打开本地轨迹文件或目录，macOS 支持系统选择框，浏览器保留路径输入。单条导入成功后直接打开并定位。
+
+[完整发布说明](docs/releases/v0.0.25.md)
+
 ## [0.0.24] — 2026-12-15
 
 ### Added

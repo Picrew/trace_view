@@ -144,6 +144,23 @@ describe('web UI (jsdom render)', () => {
     expect(item.textContent).toContain('Login bug fix session');
   });
 
+  it('keeps Harbor import visible without any rollouts and separates the general + action', async () => {
+    const harbor = container.querySelector<HTMLButtonElement>('.provider-chips [aria-label="Import Harbor rollouts"]')!;
+    expect(harbor.textContent).toContain('Harbor');
+    expect(harbor.disabled).toBe(false);
+    expect(container.querySelector('.provider-harbor[aria-pressed]')).toBeNull();
+    expect(container.querySelector<HTMLInputElement>('input[type="file"]')?.multiple).toBe(true);
+    const toggle = container.querySelector<HTMLButtonElement>('.library-actions [aria-expanded]')!;
+    await act(async () => toggle.click());
+    const form = container.querySelector('.import-box')!;
+    expect(form.querySelector('input[type="file"]')).toBeNull();
+    expect(form.textContent).toContain('Claude Code, Codex');
+    expect(document.activeElement).toBe(form.querySelector('input'));
+    await act(async () => toggle.click());
+    expect(container.querySelector('.import-box')).toBeNull();
+    expect(container.contains(harbor)).toBe(true);
+  });
+
   it('loads the run and renders trajectory rows', async () => {
     const item = container.querySelector('.session-item') as HTMLButtonElement;
     await act(async () => {
@@ -359,7 +376,7 @@ it('bounds the sidebar DOM and keeps the last session reachable', async () => {
   try {
     await act(async () => {
       root.render(<SessionLibrary sessions={sessions} selectedId={null} onSelect={id => { selected = id; }}
-        onRefresh={() => {}} refreshing={false} onImport={() => {}} onHarbor={() => {}} onRemoved={() => {}} />);
+        onRefresh={() => {}} refreshing={false} onImported={() => {}} onRemoved={() => {}} />);
     });
     const list = container.querySelector<HTMLElement>('.library-list')!;
     await waitFor(() => !!list.querySelector('.session-item'));
