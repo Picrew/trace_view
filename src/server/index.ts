@@ -217,6 +217,11 @@ function checkLocalMutation(req: http.IncomingMessage, port: number): string | n
   return 'Refused: missing Origin or X-Trace-Review header';
 }
 
+async function harborRequest(req: http.IncomingMessage): Promise<{ paths?: unknown; ids?: unknown }> {
+  const body = await readBody(req);
+  try { return JSON.parse(body) ?? {}; } catch { return {}; }
+}
+
 async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse, ctx: Ctx): Promise<void> {
   const url = parseUrl(req.url ?? '/', true);
   const pathname = decodeURIComponent(url.pathname ?? '/');
@@ -232,12 +237,45 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     const rebuild = url.query.rebuild === '1';
     const scanning = ctx.library.ensureFresh(30_000, refresh, rebuild);
     if (scanning) await scanning;
+    await ctx.library.harbor.ready;
     const sessions = ctx.library.all();
     return sendJson(res, 200, {
       sessions,
       dirs: ctx.library.getDirs(),
       lastScan: ctx.library.lastScan,
     });
+  }
+
+  if (pathname === '/api/import/harbor' && method === 'POST') {
+    const denied = checkLocalMutation(req, ctx.portRef.value);
+    if (denied) return sendError(res, 403, denied);
+    const store = ctx.library.harbor;
+    // Browser files arrive as streams. Local scripts may pass a batch of paths instead.
+    if (typeof url.query.name === 'string') {
+      const result = await store.import(url.query.name, req);
+      return sendJson(res, 200, { results: [result] });
+    }
+    const paths = (await harborRequest(req)).paths;
+    if (!Array.isArray(paths) || !paths.length || paths.some(p => typeof p !== 'string' || !path.isAbsolute(p))) {
+      return sendError(res, 400, 'Expected a non-empty array of absolute file paths in "paths".');
+    }
+    const results = [];
+    for (const file of paths) results.push(await store.import(file));
+    return sendJson(res, 200, { results });
+  }
+
+  if (pathname === '/api/harbor/remove' && method === 'POST') {
+    const denied = checkLocalMutation(req, ctx.portRef.value);
+    if (denied) return sendError(res, 403, denied);
+    const ids = (await harborRequest(req)).ids;
+    if (!Array.isArray(ids) || !ids.length || ids.some(id => typeof id !== 'string' || !id.startsWith('harbor:'))) {
+      return sendError(res, 400, 'Expected Harbor session IDs.');
+    }
+    for (const id of ids) {
+      await ctx.library.harbor.remove(id);
+      ctx.cache.delete(id);
+    }
+    return sendJson(res, 200, { ok: true });
   }
 
   if (pathname === '/api/import' && method === 'POST') {
@@ -325,6 +363,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
       return sendJson(res, 200, { query: q, through, ...result });
     }
     if (sub === 'stream') {
+      if (handle.adapter.id === 'harbor') return sendError(res, 400, 'Offline rollouts have no live stream.');
       initSse(res);
       entry.watcher.addClient(res, compact);
       // EventSource automatically sends the last delivered id on reconnect.
@@ -353,6 +392,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
 }
 
 async function loadRun(ctx: Ctx, runId: string) {
+  if (runId.startsWith('harbor:')) await ctx.library.harbor.ready;
   if (ctx.library.lastScan === 0 && !ctx.library.get(runId)) {
     await ctx.library.waitInitialScan();
   }

@@ -8,6 +8,7 @@ import { isZstdPath, ZSTD_SUPPORTED } from '../core/reader.js';
 import { readAgyAnnotationTitle } from '../core/agy-projector.js';
 import { looksLikeOpencodeSession } from '../core/opencode-projector.js';
 import { sameSource, sourceStamp, type SourceStamp } from '../core/source-stamp.js';
+import { HarborLibrary } from './harbor.js';
 import { CodexTitleIndex } from './codex-index.js';
 
 /** Persisted per-file summary cache to keep library scans cheap. */
@@ -55,6 +56,7 @@ function resolvedAgyDirs(dirs: LibraryDirs): string[] {
 }
 
 export class Library {
+  readonly harbor = new HarborLibrary();
   private cache = new Map<string, SourceStamp & { summary: SessionSummary }>();
   private summaries = new Map<string, SessionSummary>(); // runId → summary
   private byPath = new Map<string, SessionSummary>();
@@ -116,7 +118,7 @@ export class Library {
   }
 
   get(runId: string): SessionSummary | undefined {
-    return this.summaries.get(runId);
+    return this.summaries.get(runId) ?? this.harbor.sessions.get(runId);
   }
 
   findByPath(filePath: string): SessionSummary | undefined {
@@ -124,7 +126,8 @@ export class Library {
   }
 
   all(): SessionSummary[] {
-    return [...this.summaries.values()].sort((a, b) => b.mtimeMs - a.mtimeMs);
+    return [...this.summaries.values(), ...this.harbor.sessions.values()].sort((a, b) =>
+      b.mtimeMs - a.mtimeMs || (a.harbor?.record ?? 0) - (b.harbor?.record ?? 0));
   }
 
   get lastScan(): number {

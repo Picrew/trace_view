@@ -1,4 +1,4 @@
-import type { FileChangeSummary, SessionSummary, TimelineSpan, TraceEvent, TraceRun } from './types.js';
+import type { HarborImportResult, FileChangeSummary, SessionSummary, TimelineSpan, TraceEvent, TraceRun } from './types.js';
 
 export interface LibraryResponse {
   sessions: SessionSummary[];
@@ -62,6 +62,15 @@ export const api = {
     json<{ query: string; matches: SearchMatch[]; truncated: boolean; through: number }>(
       `/api/runs/${encodeURIComponent(runId)}/search?q=${encodeURIComponent(q)}&limit=${limit}&after=${after}`, { signal },
     ),
+  importHarbor: (file: File) =>
+    json<{ results: HarborImportResult[] }>(`/api/import/harbor?name=${encodeURIComponent(file.name)}`, {
+      method: 'POST', headers: { 'X-Trace-Review': '1' }, body: file,
+    }),
+  removeHarbor: (ids: string[]) =>
+    json<{ ok: boolean }>('/api/harbor/remove', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Trace-Review': '1' },
+      body: JSON.stringify({ ids }),
+    }),
   importPath: (path: string) =>
     json<{ imported: number; sessions: SessionSummary[] }>('/api/import', {
       method: 'POST',

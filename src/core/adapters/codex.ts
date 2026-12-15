@@ -15,29 +15,12 @@ import type {
 import { newParserMeta, type ParseCtx, type ParserStateBase, type TraceAdapter } from '../adapter.js';
 import {
   classifyTool,
+  executionExitCode,
   oneLine,
   parseTimestampMs,
   toolSummary,
   truncate,
 } from '../util.js';
-
-/** Only inspect the execution envelope. The command's own stdout is arbitrary text. */
-function executionExitCode(output: string): number | undefined {
-  const header = output.split(/^Output:[ \t]*\r?$/m, 1)[0];
-  const match = /^(?:Process|Script) exited with code (-?\d+)\s*$/mi.exec(header);
-  if (match) return Number(match[1]);
-  // Older shell tools return an encoded {output, metadata: {exit_code}} object.
-  if (output.startsWith('{')) {
-    try {
-      const result = JSON.parse(output);
-      const code = result.metadata?.exit_code ?? result.exit_code;
-      if (Number.isInteger(code)) return code as number;
-    } catch {
-      // Plain output can also begin with a brace.
-    }
-  }
-  return undefined;
-}
 
 interface PendingCall {
   eventId: string;

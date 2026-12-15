@@ -3,11 +3,12 @@ import type { TraceAdapter } from '../adapter.js';
 import { AgyAdapter } from './agy.js';
 import { ClaudeAdapter } from './claude.js';
 import { CodexAdapter } from './codex.js';
+import { HarborAdapter } from './harbor.js';
 import { GenericAdapter } from './generic.js';
 import { OpencodeAdapter } from './opencode.js';
 import { PiAdapter } from './pi.js';
 
-export { AgyAdapter, ClaudeAdapter, CodexAdapter, GenericAdapter, OpencodeAdapter, PiAdapter };
+export { AgyAdapter, ClaudeAdapter, CodexAdapter, GenericAdapter, HarborAdapter, OpencodeAdapter, PiAdapter };
 
 const registry: Partial<Record<TraceProvider, TraceAdapter<any>>> = {
   'claude-code': new ClaudeAdapter(),
@@ -15,6 +16,7 @@ const registry: Partial<Record<TraceProvider, TraceAdapter<any>>> = {
   opencode: new OpencodeAdapter(),
   pi: new PiAdapter(),
   agy: new AgyAdapter(),
+  harbor: new HarborAdapter(),
   generic: new GenericAdapter(),
 };
 

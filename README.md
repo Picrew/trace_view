@@ -12,6 +12,7 @@
 |---|---|
 | **Native App** | macOS 原生应用窗口(AppKit + WKWebView):双击即用,有 Dock 图标和菜单栏;同一 server 期间任意浏览器访问 `127.0.0.1:7860` 亦可,两边共存 |
 | **Providers** | Claude Code(`~/.claude/projects`)、Codex CLI(`~/.codex/sessions` + `archived_sessions`,支持 v0/v1/0.148 三代格式,含压缩的 `.jsonl.zst` 归档)、OpenCode(`~/.local/share/opencode/storage`,session/message/part 三层存储自动聚合)、pi(`~/.pi/agent/sessions`)、Antigravity 桌面客户端与 CLI(`~/.gemini/antigravity/conversations` + `~/.gemini/antigravity-cli/conversations`,SQLite + protobuf 自动解码,含 WAL 与官方标题)、通用 `.jsonl`/`.ndjson`/`.db` 手动导入 |
+| **Harbor** | 从 `+` 主动选择或拖入一个或多个 JSON / JSONL 文件，按 rollout 独立阅读、搜索和管理本地副本 |
 | **Session Library** | 按来源、标题、项目、文件名和分支过滤，按日期分组。窗口内保留最近 20 个会话的阅读位置、展开项、筛选和搜索状态 |
 | **Trajectory** | 虚拟滚动的完整轨迹:user/assistant/reasoning/tool call+result/system/error/compaction/unknown,连续工具调用自动聚合,可展开 |
 | **Request Boundaries** | 每个 model request 一条分隔线(带模型名与耗时)——看清一个 run 到底拆了多少次真实请求 |
@@ -69,11 +70,36 @@ trace-review [--port 7860] [--no-open]
 npm run dev        # vite(5173,代理 /api)+ tsx watch
 ```
 
-测试与检查:
+## 离线导入 Harbor
+
+点左侧会话库的 **+ → Import Harbor rollouts**，选择或拖入一个或多个 `.json` / `.jsonl` 文件。可以混选两种格式。原来的路径输入框仍用于打开本地会话或目录。
+
+| 文件内容 | 处理方式 |
+|---|---|
+| Harbor trial 的 `agent/trajectory.json` | 读取 [ATIF](https://github.com/harbor-framework/harbor/blob/main/docs-mintlify/agents/atif.mdx) 的 `steps`，内嵌的 `subagent_trajectories` 单独列出 |
+| `trajectory.native.json`、研究导出的 `rollouts.jsonl` | 支持 `messages`、`prompt` 与 `completion` 消息数组，也可用 `trajectory` 包裹 |
+| 多条轨迹 | JSON 数组、`trajectories` 数组或一行一条的 JSONL，每条独立打开。逐步写入的 JSONL 会合成一条轨迹，`step_id` 回到 1 时另起一条 |
+
+导入后自动打开第一条新增轨迹。从 **Harbor** 筛选器可以按任务、文件名、模型或 ID 查找。用 **Remove copies…** 移除当前轨迹或当前筛选出的全部副本。副本保存在 `~/.trace-review/harbor/`，重启后仍可离线查看，原文件不变。
+
+- 重复记录会跳过。批量导入时，损坏的行不影响其余有效记录，每个文件最多显示 5 条问题详情。
+- 请选含实际步骤或消息的文件。只有评分的 `result.json` 和仅含路径的索引无法还原轨迹。应用不会跟随记录中的路径或访问远程资源。
+- JSONL 按行处理。单个 JSON 文件、单行 JSONL 或同一条连续步骤序列的上限为 64 × 1024² 个 UTF-16 码元。大批量数据建议用一行一条 rollout 的 JSONL。
+
+应用运行时，也可以通过本地接口传入一个或多个绝对路径。返回值 `results` 按文件给出 `imported`、`duplicates`、`skipped` 和 `issues`。
+
+```bash
+curl -sS http://127.0.0.1:7860/api/import/harbor \
+  -H 'X-Trace-Review: 1' -H 'Content-Type: application/json' \
+  -d '{"paths":["/absolute/path/trajectory.json","/absolute/path/rollouts.jsonl"]}'
+```
+
+## 测试与检查
 
 ```bash
 npm run test:navigation  # 构建并运行独立的浏览器回归，默认使用 macOS Chrome，可通过 CHROME_PATH 指定路径
-npm test           # 114 个测试(parsers / run-builder / API / UI 渲染 / live tail / 稳定性回归)
+npm run test:harbor      # 浏览器回归，覆盖多选、拖入、去重、跳转和副本移除
+npm test           # 124 个测试(parsers / run-builder / API / UI 渲染 / live tail / 稳定性回归)
 npm run typecheck  # server + web 双 tsconfig
 npx tsx scripts/e2e-check.ts  # 真实浏览器 e2e(需 Chrome)
 node scripts/bench-parse.ts    # 用本机最大的真实 trace 跑解析基准
@@ -87,7 +113,7 @@ npm run package:mac            # 打包 .app + .dmg(Swift 壳 + Node SEA 单文�
         antigravity(+cli)/conversations  手动导入
         └─────────────────┴────────┬────────┴──────────────┴──────────┘
                                    ▼
-   Claude / Codex / OpenCode / pi / agy / Generic Adapter  src/core/adapters/
+   Claude / Codex / OpenCode / pi / agy / Harbor / Generic    src/core/adapters/
                                    ▼
              Unified Trace Schema (12 event kinds)        src/core/schema.ts
                        ▼

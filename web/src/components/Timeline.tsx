@@ -122,6 +122,15 @@ export function Timeline({
 
   const xOf = useCallback((ms: number) => LABEL_W + (ms - v.start) * pxPerMs, [v, pxPerMs]);
 
+  // ATIF steps often have just one timestamp. Keep point events visible
+  // and clickable at both edges without inventing a duration.
+  const bounds = useCallback((s: TimelineSpan) => {
+    if (s.endMs < v.start || s.startMs > v.start + v.span) return null;
+    const start = Math.max(LABEL_W, Math.min(size.w - MIN_SPAN_PX, xOf(s.startMs)));
+    const end = Math.min(size.w, Math.max(start + MIN_SPAN_PX, xOf(s.endMs)));
+    return { start, end };
+  }, [v, size.w, xOf]);
+
   // Paint order: requests (background band) → tools → errors on top.
   const ordered = useMemo(() => {
     const rank = (s: TimelineSpan) => (s.isError ? 2 : s.spanKind === 'request' ? 0 : 1);
@@ -188,10 +197,10 @@ export function Timeline({
       const ti = trackIndex.get(s.track);
       if (ti === undefined) continue;
       const y = laneY(ti);
-      const x1 = Math.max(LABEL_W, xOf(s.startMs));
-      const x2 = Math.min(size.w, xOf(s.endMs));
-      if (x2 <= LABEL_W || x1 >= size.w) continue;
-      const raw = Math.max(MIN_SPAN_PX, x2 - x1);
+      const range = bounds(s);
+      if (!range) continue;
+      const x1 = range.start;
+      const raw = range.end - x1;
       // 1px breathing room between back-to-back spans once they're wide enough.
       const w = raw > 3 ? raw - 1 : raw;
       const hovered = hover?.span.id === s.id;
@@ -231,7 +240,7 @@ export function Timeline({
       ctx.globalAlpha = 1;
     }
     ctx.restore();
-  }, [ordered, tracks, size, v, domain, xOf, totalH, pxPerMs, hover, matchEventIds, activeMatchId]);
+  }, [ordered, tracks, size, v, domain, xOf, bounds, totalH, pxPerMs, hover, matchEventIds, activeMatchId]);
 
   const findSpanAt = useCallback(
     (clientX: number, clientY: number): TimelineSpan | null => {
@@ -252,10 +261,9 @@ export function Timeline({
       let bestScore = Infinity;
       for (const s of spans) {
         if (s.track !== targetTrack) continue;
-        const x1 = Math.max(LABEL_W, xOf(s.startMs));
-        const rawEnd = xOf(s.endMs);
-        const x2 = Math.min(size.w, Math.max(x1 + MIN_SPAN_PX, rawEnd));
-        if (x2 <= LABEL_W || x1 >= size.w) continue;
+        const range = bounds(s);
+        if (!range) continue;
+        const { start: x1, end: x2 } = range;
         const pad = x2 - x1 <= 4 ? 1.5 : 0;
         if (x >= x1 - pad && x <= x2 + pad) {
           // Prefer error spans (painted on top), then shorter durations.
@@ -269,7 +277,7 @@ export function Timeline({
       }
       return best;
     },
-    [spans, tracks, xOf, size.w],
+    [spans, tracks, bounds],
   );
 
   const onCanvasMove = (e: React.MouseEvent<HTMLCanvasElement>) => {

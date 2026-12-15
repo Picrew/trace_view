@@ -99,7 +99,7 @@ export type Jump = { id: string } | { restore: Location };
 /** Keep only UI state for the most recent sessions in this window. */
 export function openReading(history: Map<string, Reading>, id: string): Reading {
   const reading = history.get(id) ?? {
-    filters: new Set<string>(), selected: null, follow: true, search: '',
+    filters: new Set<string>(), selected: null, follow: !id.startsWith('harbor:'), search: '',
     inspectorOpen: false, filesOpen: false, expanded: new Set<string>(), reasoningOpen: new Set<string>(),
   };
   history.delete(id);

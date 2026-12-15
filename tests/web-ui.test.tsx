@@ -359,7 +359,7 @@ it('bounds the sidebar DOM and keeps the last session reachable', async () => {
   try {
     await act(async () => {
       root.render(<SessionLibrary sessions={sessions} selectedId={null} onSelect={id => { selected = id; }}
-        onRefresh={() => {}} refreshing={false} onImport={() => {}} />);
+        onRefresh={() => {}} refreshing={false} onImport={() => {}} onHarbor={() => {}} onRemoved={() => {}} />);
     });
     const list = container.querySelector<HTMLElement>('.library-list')!;
     await waitFor(() => !!list.querySelector('.session-item'));

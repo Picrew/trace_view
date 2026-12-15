@@ -1,0 +1,121 @@
+// Run after npm run build. All files and copies live in a disposable home.
+import assert from 'node:assert/strict';
+import { mkdtemp, writeFile, rm, readFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import puppeteer from 'puppeteer-core';
+
+const home = await mkdtemp(join(tmpdir(), 'harbor-ui-'));
+const previous = process.env.HOME;
+const file = join(home, 'trajectory.json');
+const batch = join(home, 'rollouts.jsonl');
+const fixture = {
+  schema_version: 'ATIF-v1.7', session_id: 'research-42', agent: { name: 'Analyst', model_name: 'demo-model' },
+  steps: [
+    { step_id: 1, source: 'user', message: 'Find the March revenue total and check it against the ledger.' },
+    { step_id: 2, source: 'agent', message: 'I’ll read the ledger.', reasoning_content: 'Use the March entries only.',
+      timestamp: '2026-10-06T09:12:06Z',
+      tool_calls: [{ tool_call_id: 'c1', function_name: 'read_file', arguments: { path: 'ledger.csv' } }],
+      observation: { results: [{ source_call_id: 'c1', content: 'March,1250\nApril,980' }] } },
+    { step_id: 3, source: 'agent', message: 'March revenue was **$1,250**.', timestamp: '2026-10-06T09:12:14Z' },
+  ],
+  final_metrics: { total_prompt_tokens: 2400, total_completion_tokens: 120 },
+};
+const rows = [0, 1].map(reward => JSON.stringify({
+  example_id: reward, reward, info: { task_name: 'Monthly revenue · sample ' + (reward + 1) },
+  prompt: [{ role: 'user', content: 'Check the monthly balance.' }],
+  completion: [{ role: 'assistant', content: 'Summary ' + reward }],
+}));
+let browser, server, page;
+const shot = async name => {
+  if (process.env.SHOTS) await page.screenshot({ path: join(process.env.SHOTS, name + '.png') });
+};
+try {
+  process.env.HOME = home;
+  await writeFile(file, JSON.stringify(fixture, null, 2));
+  await writeFile(batch, [rows[0], 'broken', rows[1]].join('\n'));
+  const { createTraceReviewServer } = await import('../dist/server/index.js');
+  server = await createTraceReviewServer({ port: 0 });
+  browser = await puppeteer.launch({
+    executablePath: process.env.CHROME_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    headless: true,
+  });
+  page = await browser.newPage();
+  page.setDefaultTimeout(7500);
+  const errors = [];
+  const streams = [];
+  page.on('pageerror', err => errors.push(String(err)));
+  page.on('request', req => { if (req.url().includes('/stream?')) streams.push(req.url()); });
+  await page.setViewport({ width: 1280, height: 840 });
+  await page.goto('http://127.0.0.1:' + server.port);
+  const toggle = '.library-actions button[aria-expanded]';
+  await page.click(toggle);
+  await page.waitForSelector('.harbor-drop');
+  assert.equal(await page.$('.session-item'), null);
+  await shot('choose');
+  const picking = page.waitForFileChooser();
+  await page.click('.harbor-drop');
+  const chooser = await picking;
+  assert.equal(chooser.isMultiple(), true);
+  await chooser.accept([file, batch]);
+  await page.waitForSelector('.tool-header');
+  await page.waitForSelector('.harbor-issue');
+  assert.match(await page.$eval('.harbor-report', el => el.textContent), /3 added.*1 skipped.*Line 2/);
+  assert.equal(await page.$$eval('.session-item', els => els.length), 3);
+  assert.equal(await page.$('.live-badge'), null);
+  assert.equal(await page.$('.live-dot'), null);
+  await page.click('.timeline-canvas', { offset: { x: 61, y: 45 } });
+  await page.waitForSelector('.tool-header[aria-expanded="true"]');
+  await page.waitForSelector('.tool-output');
+  await shot('rollouts');
+  await page.click('.tool-inspect-btn:last-child');
+  await page.waitForSelector('.raw-json');
+  await page.setViewport({ width: 960, height: 600 });
+  await page.click('[aria-label="Close inspector"]');
+  await page.waitForSelector('.session-item', { visible: true });
+  await shot('narrow');
+  console.log('PASS multiple files, partial success, raw step, offline mode, compact layout');
+  await page.$eval('.harbor-drop', (el, json) => {
+    const data = new DataTransfer();
+    data.items.add(new File([json], 'renamed.json'));
+    el.dispatchEvent(new DragEvent('drop', { bubbles: true, dataTransfer: data }));
+  }, JSON.stringify(fixture));
+  await page.waitForFunction(() => document.querySelector('.harbor-report')?.textContent.includes('1 already here'));
+  await page.reload();
+  await page.waitForSelector('.tool-header');
+  await page.click('.provider-chip.provider-harbor');
+  await page.type('[aria-label="Search sessions"]', 'sample 1');
+  await page.waitForFunction(() => document.querySelectorAll('.session-item').length === 1);
+  await page.click('.session-item');
+  await page.waitForSelector('.run-header .harbor-reward');
+  assert.equal(await page.$eval('.run-header .harbor-reward', el => el.textContent), 'Reward 0');
+  await page.click('.harbor-selection button');
+  await page.click('.harbor-selection .danger');
+  await page.waitForFunction(() => document.querySelectorAll('.session-item').length === 2);
+  assert.equal(await page.$('.run-header'), null);
+  assert.equal(await readFile(batch, 'utf8'), [rows[0], 'broken', rows[1]].join('\n'));
+  await page.click('.session-item');
+  await page.waitForSelector('.run-header');
+  await page.click('.harbor-selection button');
+  assert.equal(await page.$$eval('.harbor-selection .danger', buttons => buttons.length), 2);
+  await page.click('.harbor-selection .danger');
+  await page.waitForFunction(() => document.querySelectorAll('.session-item').length === 1);
+  assert.equal(await page.$('.harbor-selection .danger'), null);
+  await page.click('.harbor-selection button');
+  await page.click('.harbor-selection .danger');
+  await page.waitForFunction(() => !document.querySelector('.session-item'));
+  assert.equal(await readFile(file, 'utf8'), JSON.stringify(fixture, null, 2));
+  assert.deepEqual(streams, []);
+  assert.deepEqual(errors, []);
+  console.log('PASS drag and drop, dedupe, reload, reward 0, scoped removal and original preservation');
+} catch (err) {
+  if (page) await shot('failure');
+  throw err;
+} finally {
+  await browser?.close();
+  server?.close();
+  server?.server.closeAllConnections();
+  if (previous === undefined) delete process.env.HOME;
+  else process.env.HOME = previous;
+  await rm(home, { recursive: true, force: true });
+}
