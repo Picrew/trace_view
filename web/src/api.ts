@@ -51,10 +51,12 @@ async function json<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   library: (refresh = false) => json<LibraryResponse>(`/api/library${refresh ? '?refresh=1' : ''}`),
-  snapshot: (runId: string) => json<RunSnapshot>(`/api/runs/${encodeURIComponent(runId)}/snapshot`),
-  raw: (runId: string, eventId: string) =>
+  snapshot: (runId: string, signal: AbortSignal) => json<RunSnapshot>(`/api/runs/${encodeURIComponent(runId)}/snapshot?view=compact`, { signal }),
+  event: (runId: string, eventId: string, signal: AbortSignal) =>
+    json<TraceEvent>(`/api/runs/${encodeURIComponent(runId)}/events/${encodeURIComponent(eventId)}`, { signal }),
+  raw: (runId: string, eventId: string, signal: AbortSignal) =>
     json<{ event: TraceEvent; raw: unknown }>(
-      `/api/runs/${encodeURIComponent(runId)}/raw/${encodeURIComponent(eventId)}`,
+      `/api/runs/${encodeURIComponent(runId)}/raw/${encodeURIComponent(eventId)}`, { signal },
     ),
   search: (runId: string, q: string, after: number, limit: number, signal: AbortSignal) =>
     json<{ query: string; matches: SearchMatch[]; truncated: boolean; through: number }>(
@@ -107,7 +109,8 @@ export function openStream(
   onBatch: (batches: Batch[]) => void,
   onReset: (snapshot: RunSnapshot) => void,
 ): () => void {
-  const es = new EventSource(`/api/runs/${encodeURIComponent(runId)}/stream?revision=${revision}`);
+  let es: EventSource | undefined;
+  let pause: ReturnType<typeof setTimeout> | undefined;
   let queue: Batch[] = [];
   let timer: ReturnType<typeof setTimeout> | undefined;
   function drain() {
@@ -117,7 +120,8 @@ export function openStream(
     queue = [];
     return batches;
   }
-  es.onmessage = (ev) => {
+  function receive(ev: MessageEvent) {
+    if (ev.lastEventId) revision = ev.lastEventId;
     const frame: Frame = JSON.parse(ev.data);
     if (frame.type === 'reset') {
       drain();
@@ -126,9 +130,30 @@ export function openStream(
       queue.push(frame);
       timer ??= setTimeout(() => onBatch(drain()), 300);
     }
-  };
+  }
+
+  // Short app switches stay connected. Before suspending, apply all events
+  // through the saved revision so a resumed stream can safely skip a reset.
+  function visibilityChanged() {
+    clearTimeout(pause);
+    if (document.visibilityState === 'hidden') {
+      pause = setTimeout(() => {
+        es?.close();
+        es = undefined;
+        if (queue.length) onBatch(drain());
+      }, 30_000);
+    } else if (!es) {
+      es = new EventSource(`/api/runs/${encodeURIComponent(runId)}/stream?revision=${revision}&view=compact`);
+      es.onmessage = receive;
+    }
+  }
+
+  document.addEventListener('visibilitychange', visibilityChanged);
+  visibilityChanged();
   return () => {
-    es.close();
+    document.removeEventListener('visibilitychange', visibilityChanged);
+    clearTimeout(pause);
+    es?.close();
     drain();
   };
 }

@@ -10,7 +10,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseTraceFile } from '../src/core/run-builder.js';
-import { stripForTransport, searchEvents } from '../src/server/api.js';
+import { stripForTransport, searchEvents, transportEvents } from '../src/server/api.js';
 
 // React 18 act() requires this flag outside of jest.
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
@@ -85,14 +85,18 @@ function installFetchMock() {
         lastScan: Date.now(),
       });
     }
-    if (u === `/api/runs/${handle.parsed.run.id}/snapshot`) {
+    if (u === `/api/runs/${handle.parsed.run.id}/snapshot?view=compact`) {
       return json({
         revision: handle.revision,
-        events: handle.parsed.events.map(stripForTransport),
+        events: transportEvents(handle.parsed.events, true),
         run: { ...handle.parsed.run, live: false },
         spans: handle.parsed.spans,
         fileChanges: handle.parsed.fileChanges,
       });
+    }
+    if (u.includes('/events/')) {
+      const event = handle.parsed.events.find((e) => e.id === u.split('/events/')[1])!;
+      return json(stripForTransport(event));
     }
     const rawMatch = `/api/runs/${handle.parsed.run.id}/raw/`;
     if (u.startsWith(rawMatch)) {
@@ -117,6 +121,8 @@ describe('web UI (jsdom render)', () => {
 
   beforeAll(async () => {
     handle = await parseTraceFile(FIXTURE);
+    const result = handle.parsed.events.find((e) => e.kind === 'tool_result' && e.toolName === 'Bash')!;
+    result.stderr = 'deferred marker ' + 'x'.repeat(800);
     installFetchMock();
     container = document.createElement('div');
     document.body.appendChild(container);
@@ -198,6 +204,18 @@ describe('web UI (jsdom render)', () => {
       allChip.click();
     });
     await waitFor(() => container.querySelectorAll('.tool-row').length >= 1);
+  });
+
+  it('fetches a long output only when expanded and releases the row on collapse', async () => {
+    const requests = () => (globalThis as any).__fetchCalls.filter((url: string) => url.includes('/events/'));
+    const header = [...container.querySelectorAll<HTMLButtonElement>('.tool-header')].find(el => el.textContent?.includes('Bash'))!;
+    expect(requests()).toHaveLength(0);
+    await act(async () => header.click());
+    await waitFor(() => !!container.querySelector('.tool-detail')?.textContent?.includes('deferred marker'));
+    expect(requests()).toHaveLength(1);
+    await act(async () => header.click());
+    expect(header.getAttribute('aria-expanded')).toBe('false');
+    expect(container.querySelector('.tool-detail')).toBeNull();
   });
 
   it('opens the inspector with metadata and raw JSON on event click', async () => {
@@ -322,4 +340,37 @@ describe('web UI (jsdom render)', () => {
     const linkText = renderMarkdown('see [login docs](https://x.com/a) ok', 'login');
     expect(linkText).toContain('><mark class="search-hl">login</mark> docs</a>'); // link text highlighted
   });
+});
+
+it('bounds the sidebar DOM and keeps the last session reachable', async () => {
+  const { SessionLibrary } = await import('../web/src/components/SessionLibrary.js');
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  const { parsed } = await parseTraceFile(FIXTURE);
+  const sessions = Array.from({ length: 1200 }, (_, i) => ({
+    ...parsed.run, id: String(i), title: 'Session ' + i, project: 'demo',
+  }));
+  let selected = '';
+  try {
+    await act(async () => {
+      root.render(<SessionLibrary sessions={sessions} selectedId={null} onSelect={id => { selected = id; }}
+        onRefresh={() => {}} refreshing={false} onImport={() => {}} />);
+    });
+    const list = container.querySelector<HTMLElement>('.library-list')!;
+    await waitFor(() => !!list.querySelector('.session-item'));
+    expect(list.querySelectorAll('.session-item').length).toBeLessThan(40);
+    const height = parseFloat(list.querySelector<HTMLElement>('.library-group')!.style.height);
+    await act(async () => {
+      list.scrollTop = height - 60;
+      list.dispatchEvent(new Event('scroll'));
+    });
+    const last = [...list.querySelectorAll<HTMLButtonElement>('.session-item')].at(-1)!;
+    expect(last.textContent).toContain('Session 1199');
+    last.click();
+    expect(selected).toBe('1199');
+  } finally {
+    act(() => root.unmount());
+    container.remove();
+  }
 });

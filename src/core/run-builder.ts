@@ -425,7 +425,8 @@ export async function summarizeTraceFile(
 
   let head: unknown[];
   try {
-    head = await readHeadLines(filePath, 512 * 1024);
+    const budget = 512 * 1024;
+    head = await readHeadLines(filePath, isZstdPath(filePath) ? budget : Math.min(st.size + 1, budget));
   } catch {
     return null;
   }

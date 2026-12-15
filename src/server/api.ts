@@ -4,13 +4,14 @@ import { Buffer } from 'node:buffer';
 import type { EventLoc, TraceEvent } from '../core/schema.js';
 import type { ParseHandle } from '../core/run-builder.js';
 import { isZstdPath, readJsonlLines } from '../core/reader.js';
+import { payloadBytes } from './event-size.js';
 
 /** Remove server-only fields and over-size payloads before sending to the UI. */
 export function stripForTransport(event: TraceEvent): TraceEvent {
   const { loc: _loc, ...rest } = event as TraceEvent & { loc?: unknown };
   void _loc;
   if (rest.kind === 'tool_call' && rest.input !== undefined) {
-    (rest as any).input = shrinkValue(rest.input, 16_384);
+    rest.input = shrinkValue(rest.input, 16_384);
   }
   return rest;
 }
@@ -32,9 +33,26 @@ function shrinkValue(value: unknown, maxChars: number): unknown {
   return value;
 }
 
+// Keep small tool details inline so the common case opens synchronously.
+function compactEvent(event: TraceEvent): TraceEvent {
+  if (event.kind === 'tool_call' && payloadBytes(event) > 1024) {
+    const { input, loc, ...meta } = event;
+    return { ...meta, detailsDeferred: true };
+  }
+  if (event.kind === 'tool_result' && payloadBytes(event) > 1024) {
+    const { output, stdout, stderr, structuredPatch, loc, ...meta } = event;
+    return { ...meta, detailsDeferred: true };
+  }
+  return stripForTransport(event);
+}
+
+export function transportEvents(events: TraceEvent[], compact: boolean): TraceEvent[] {
+  return events.map(compact ? compactEvent : stripForTransport);
+}
+
 /** Initial load and SSE resets share one consistent run snapshot. */
-export function runSnapshot({ revision, parsed }: ParseHandle) {
-  return { ...parsed, revision, events: parsed.events.map(stripForTransport) };
+export function runSnapshot({ revision, parsed }: ParseHandle, compact = false) {
+  return { ...parsed, revision, events: transportEvents(parsed.events, compact) };
 }
 
 export interface SearchMatch {
@@ -280,5 +298,6 @@ export function sendError(res: ServerResponse, status: number, message: string):
 export function eventBySeq(handle: ParseHandle, eventId: string): TraceEvent | undefined {
   const seq = Number(eventId.replace(/^e/, ''));
   if (!Number.isInteger(seq) || seq < 0) return undefined;
-  return handle.parsed.events.find((e) => e.seq === seq);
+  const { events } = handle.parsed;
+  return events[seq]?.seq === seq ? events[seq] : events.find((e) => e.seq === seq);
 }

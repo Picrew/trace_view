@@ -1,15 +1,19 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createContext, useContext, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
-import type { FileChangeEvent, StructuredPatch, TraceEvent } from '../types.js';
+import type { FileChangeEvent, StructuredPatch, ToolCallEvent, ToolResultEvent, TraceEvent } from '../types.js';
 import type { Row, ToolPair } from '../rows.js';
-import { buildRows } from '../rows.js';
+import { api } from '../api.js';
+import { buildRows, rowIndexByEvent } from '../rows.js';
 import { fmtDuration, fmtTime, fmtTokens } from '../format.js';
 import { Highlight, splitHighlight } from '../highlight.js';
 import { SafeMarkdown } from './SafeMarkdown.js';
 import { JsonView } from './JsonView.js';
 import { IconAlert, IconArrowDown, IconCheck, IconChevron, IconCompact, IconImage, IconInfo, IconSearch, IconUnknown } from './Icons.js';
 
+const RunId = createContext('');
+
 export function Trajectory({
+  runId,
   events,
   selectedEventId,
   onSelect,
@@ -19,6 +23,7 @@ export function Trajectory({
   matchEventIds,
   activeMatchId,
 }: {
+  runId: string;
   events: TraceEvent[];
   selectedEventId: string | null;
   onSelect: (eventId: string) => void;
@@ -34,42 +39,27 @@ export function Trajectory({
   const [reasoningOpen, setReasoningOpen] = useState<Set<string>>(new Set());
   const [follow, setFollow] = useState(true);
 
-  const toggle = (key: string) => {
+  const toggle = useCallback((key: string) => {
     setExpanded((prev) => {
       const next = new Set(prev);
       if (next.has(key)) next.delete(key);
       else next.add(key);
       return next;
     });
-  };
+  }, []);
 
   const virtualizer = useVirtualizer({
     count: rows.length,
     getScrollElement: () => parentRef.current,
     estimateSize: (i) => estimateRow(rows[i]),
-    getItemKey: (i) => rows[i].key,
+    getItemKey: useCallback((i: number) => rows[i].key, [rows]),
     overscan: 12,
     // Fallback viewport before the element is measured (also helps jsdom tests).
     initialRect: { width: 1000, height: 600 },
   });
 
   // Jump-to-event handling.
-  const indexByEvent = useMemo(() => {
-    const map = new Map<string, number>();
-    rows.forEach((row, i) => {
-      if (row.kind === 'event') map.set(row.event.id, i);
-      else if (row.kind === 'tool') {
-        if (row.pair.call) map.set(row.pair.call.id, i);
-        if (row.pair.result) map.set(row.pair.result.id, i);
-      } else {
-        for (const p of row.pairs) {
-          if (p.call) map.set(p.call.id, i);
-          if (p.result) map.set(p.result.id, i);
-        }
-      }
-    });
-    return map;
-  }, [rows]);
+  const indexByEvent = useMemo(() => rowIndexByEvent(rows), [rows]);
 
   const lastJumpRef = useRef<{ id: string | null; seq: number }>({ id: null, seq: -1 });
   useEffect(() => {
@@ -126,53 +116,55 @@ export function Trajectory({
   }, [rows.length]);
 
   return (
-    <div className="trajectory-wrap">
-      <div className="trajectory" ref={parentRef} onScroll={onScroll}>
-        <div style={{ height: virtualizer.getTotalSize(), position: 'relative', width: '100%' }}>
-        {virtualizer.getVirtualItems().map((vi) => (
-          <div
-            key={vi.key}
-            data-index={vi.index}
-            ref={virtualizer.measureElement}
-            style={{
-              position: 'absolute',
-              top: 0,
-              left: 0,
-              width: '100%',
-              transform: `translateY(${vi.start}px)`,
-            }}
-          >
-            <RowView
-              row={rows[vi.index]}
-              expanded={expanded}
-              onToggle={toggle}
-              reasoningOpen={reasoningOpen}
-              onToggleReasoning={(k) =>
-                setReasoningOpen((prev) => {
-                  const next = new Set(prev);
-                  if (next.has(k)) next.delete(k);
-                  else next.add(k);
-                  return next;
-                })
-              }
-              selectedEventId={selectedEventId}
-              onSelect={onSelect}
-              searchQuery={searchQuery}
-              matchEventIds={matchEventIds}
-              activeMatchId={activeMatchId}
-            />
+    <RunId.Provider value={runId}>
+      <div className="trajectory-wrap">
+        <div className="trajectory" ref={parentRef} onScroll={onScroll}>
+          <div style={{ height: virtualizer.getTotalSize(), position: 'relative', width: '100%' }}>
+            {virtualizer.getVirtualItems().map((vi) => (
+              <div
+                key={vi.key}
+                data-index={vi.index}
+                ref={virtualizer.measureElement}
+                style={{
+                  position: 'absolute',
+                  top: 0,
+                  left: 0,
+                  width: '100%',
+                  transform: `translateY(${vi.start}px)`,
+                }}
+              >
+                <RowView
+                  row={rows[vi.index]}
+                  expanded={expanded}
+                  onToggle={toggle}
+                  reasoningOpen={reasoningOpen}
+                  onToggleReasoning={(k) =>
+                    setReasoningOpen((prev) => {
+                      const next = new Set(prev);
+                      if (next.has(k)) next.delete(k);
+                      else next.add(k);
+                      return next;
+                    })
+                  }
+                  selectedEventId={selectedEventId}
+                  onSelect={onSelect}
+                  searchQuery={searchQuery}
+                  matchEventIds={matchEventIds}
+                  activeMatchId={activeMatchId}
+                />
+              </div>
+            ))}
           </div>
-        ))}
+          {rows.length === 0 && <div className="trajectory-empty">No events match the current filters.</div>}
+        </div>
+        {live && !follow && (
+          <button className="follow-btn" onClick={jumpToBottom} title="Follow live events">
+            <IconArrowDown size={13} />
+            Follow live
+          </button>
+        )}
       </div>
-        {rows.length === 0 && <div className="trajectory-empty">No events match the current filters.</div>}
-      </div>
-      {live && !follow && (
-        <button className="follow-btn" onClick={jumpToBottom} title="Follow live events">
-          <IconArrowDown size={13} />
-          Follow live
-        </button>
-      )}
-    </div>
+    </RunId.Provider>
   );
 }
 
@@ -600,9 +592,10 @@ function ToolRow({
       <div className="row-body">
         <button
           className="tool-header"
+          aria-expanded={expanded}
           onClick={() => {
             onToggle();
-            onSelect(anchor.id);
+            if (!expanded) onSelect(anchor.id);
           }}
         >
           <span className={`tool-cat cat-${call?.toolCategory ?? 'other'}`}>{name}</span>
@@ -632,23 +625,8 @@ function ToolRow({
         </button>
         {expanded && (
           <div className="tool-detail" onClick={(e) => e.stopPropagation()}>
-            {call?.input !== undefined && (
-              <div className="tool-section">
-                <div className="tool-section-label">Arguments</div>
-                <JsonView data={call.input} name={undefined} defaultOpen />
-              </div>
-            )}
-            {result?.stdout && (
-              <OutputBlock label="stdout" text={result.stdout} highlight={searchQuery} />
-            )}
-            {result?.stderr && <OutputBlock label="stderr" text={result.stderr} tone="err" highlight={searchQuery} />}
-            {result?.output && !result.stdout && <OutputBlock label="output" text={result.output} tone={isError ? 'err' : undefined} highlight={searchQuery} />}
-            {result?.structuredPatch && result.structuredPatch.length > 0 && (
-              <div className="tool-section">
-                <div className="tool-section-label">Diff</div>
-                <PatchView patches={result.structuredPatch} highlight={searchQuery} />
-              </div>
-            )}
+            {call && <ToolPayload source={call} query={searchQuery} />}
+            {result && <ToolPayload source={result} query={searchQuery} />}
             <div className="tool-meta">
               {call && <MetaChip label="call" value={call.callId} />}
               {result && <MetaChip label="duration" value={fmtDuration(result.durationMs)} />}
@@ -679,6 +657,55 @@ function ToolRow({
         )}
       </div>
     </div>
+  );
+}
+
+type ToolEvent = ToolCallEvent | ToolResultEvent;
+
+// Mounted only for expanded, visible rows. Keep deferred data local to this
+// row and invalidate by object identity even when a reset reuses event IDs.
+function ToolPayload({ source, query }: { source: ToolEvent; query: string }): JSX.Element | null {
+  const runId = useContext(RunId);
+  const [detail, setDetail] = useState<{ source: ToolEvent; event: ToolEvent | null } | null>(null);
+  useEffect(() => {
+    if (!source.detailsDeferred) return;
+    const request = new AbortController();
+    api.event(runId, source.id, request.signal).then(
+      (event) => {
+        if (request.signal.aborted) return;
+        const matches = event.kind === source.kind && event.callId === source.callId;
+        setDetail({ source, event: matches ? event : null });
+      },
+      () => {
+        if (!request.signal.aborted) setDetail({ source, event: null });
+      },
+    );
+    return () => request.abort();
+  }, [runId, source]);
+
+  if (source.detailsDeferred && detail?.source !== source) return <div className="tool-section">Loading…</div>;
+  const event = source.detailsDeferred ? detail?.event : source;
+  if (!event) return <div className="tool-section">Details unavailable. Reopen this row to retry.</div>;
+  if (event.kind === 'tool_call') {
+    return event.input === undefined ? null : (
+      <div className="tool-section">
+        <div className="tool-section-label">Arguments</div>
+        <JsonView data={event.input} defaultOpen />
+      </div>
+    );
+  }
+  return (
+    <>
+      {event.stdout && <OutputBlock label="stdout" text={event.stdout} highlight={query} />}
+      {event.stderr && <OutputBlock label="stderr" text={event.stderr} tone="err" highlight={query} />}
+      {event.output && !event.stdout && <OutputBlock label="output" text={event.output} tone={event.isError ? 'err' : undefined} highlight={query} />}
+      {event.structuredPatch && event.structuredPatch.length > 0 && (
+        <div className="tool-section">
+          <div className="tool-section-label">Diff</div>
+          <PatchView patches={event.structuredPatch} highlight={query} />
+        </div>
+      )}
+    </>
   );
 }
 

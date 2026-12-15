@@ -8,37 +8,34 @@ import { IconClose } from './Icons.js';
 
 export function Inspector({
   run,
-  event,
+  event: selected,
   onClose,
 }: {
   run: TraceRun;
   event: TraceEvent | null;
   onClose: () => void;
 }): JSX.Element {
-  const [raw, setRaw] = useState<unknown>(null);
-  const [rawLoading, setRawLoading] = useState(false);
+  const [detail, setDetail] = useState<{ selected: TraceEvent; event: TraceEvent; raw: unknown } | null>(null);
 
   useEffect(() => {
-    setRaw(null);
-    if (!event) return;
-    let cancelled = false;
-    setRawLoading(true);
-    api
-      .raw(run.id, event.id)
-      .then((r) => {
-        if (!cancelled) setRaw(r.raw);
-      })
-      .catch(() => {
-        if (!cancelled) setRaw(null);
-      })
-      .finally(() => {
-        if (!cancelled) setRawLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [run.id, event]);
+    setDetail(null);
+    if (!selected) return;
+    const request = new AbortController();
+    api.raw(run.id, selected.id, request.signal).then(
+      (response) => {
+        if (!request.signal.aborted) setDetail({ selected, ...response });
+      },
+      () => {
+        if (!request.signal.aborted) setDetail({ selected, event: selected, raw: null });
+      },
+    );
+    return () => request.abort();
+  }, [run.id, selected]);
 
+  const current = detail?.selected === selected ? detail : null;
+  const event = current?.event ?? selected;
+  const raw = current?.raw ?? null;
+  const rawLoading = !current;
   if (!event) {
     return (
       <div className="inspector">
@@ -130,7 +127,7 @@ export function Inspector({
         <div className="inspector-section">
           <div className="section-title">
             Raw JSON
-            {raw !== null && <CopyButton text={JSON.stringify(raw, null, 2)} label="Copy JSON" />}
+            {raw !== null && <CopyButton text={() => JSON.stringify(raw, null, 2)} label="Copy JSON" />}
           </div>
           {rawLoading && <div className="inspector-loading">loading raw line…</div>}
           {!rawLoading && raw === null && <div className="inspector-note">Raw not available (derived or broken line).</div>}

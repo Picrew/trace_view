@@ -60,7 +60,7 @@ export function classifyTool(toolName: string): { category: ToolCategory; mcpSer
 /** Build a one-line summary for a tool call from its arguments. */
 export function toolSummary(toolName: string, input: unknown): string {
   if (input === null || input === undefined) return toolName;
-  if (typeof input !== 'object') return `${toolName} ${truncate(String(input), 200)}`;
+  if (typeof input !== 'object') return `${toolName} ${truncate(String(input), 200).text}`;
   const obj = input as Record<string, unknown>;
   const preferred: Record<string, string[]> = {
     Read: ['file_path', 'filePath', 'path'],
@@ -121,13 +121,16 @@ export function toolSummary(toolName: string, input: unknown): string {
 
 export function truncate(s: string, max: number): { text: string; truncated: boolean } {
   if (s.length <= max) return { text: s, truncated: false };
-  return { text: s.slice(0, max), truncated: true };
+  // A V8 sliced string can pin the full tool output for the cache lifetime.
+  // Copy only the preview, preserving UTF-16 code units at the cut point.
+  const text = Buffer.from(s.slice(0, max), 'utf16le').toString('utf16le');
+  return { text, truncated: true };
 }
 
 /** Safe-ish single-line squeeze for summaries. */
 export function oneLine(s: string, max = 300): string {
   const t = s.replace(/\s+/g, ' ').trim();
-  return t.length <= max ? t : t.slice(0, max) + '…';
+  return t.length <= max ? t : truncate(t, max).text + '…';
 }
 
 export function emptyUsage() {

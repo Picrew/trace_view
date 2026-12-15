@@ -30,7 +30,7 @@ export function App(): JSX.Element {
   const [search, setSearch] = useState('');
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [filesOpen, setFilesOpen] = useState(false);
-  const loadRunRef = useRef(0);
+  const loadRunRef = useRef<AbortController | null>(null);
   const hashRunRef = useRef<string | null>(null);
 
   // --- library ---
@@ -50,8 +50,12 @@ export function App(): JSX.Element {
     void loadLibrary();
   }, [loadLibrary]);
 
+  const refreshLibrary = useCallback(() => void loadLibrary(true), [loadLibrary]);
+
   const loadRun = useCallback(async (runId: string) => {
-    const token = ++loadRunRef.current;
+    loadRunRef.current?.abort();
+    const request = new AbortController();
+    loadRunRef.current = request;
     setSelectedId(runId);
     // Keep URL hash synced so reloads and "Open in Browser" restore this run.
     hashRunRef.current = runId;
@@ -73,15 +77,15 @@ export function App(): JSX.Element {
     setFilters({ active: new Set() });
     setSearch('');
     try {
-      const initial = await api.snapshot(runId);
-      if (token !== loadRunRef.current) return;
+      const initial = await api.snapshot(runId, request.signal);
+      if (request.signal.aborted) return;
       setSnapshot(initial);
       if (initial.run.live) setLiveSource({ id: runId, revision: initial.revision });
     } catch (e) {
-      if (token !== loadRunRef.current) return;
+      if (request.signal.aborted) return;
       setLoadError((e as Error).message);
     } finally {
-      if (token === loadRunRef.current) setLoading(false);
+      if (!request.signal.aborted) setLoading(false);
     }
   }, []);
 
@@ -98,7 +102,11 @@ export function App(): JSX.Element {
     };
     applyHash();
     window.addEventListener('hashchange', applyHash);
-    return () => window.removeEventListener('hashchange', applyHash);
+    return () => {
+      window.removeEventListener('hashchange', applyHash);
+      loadRunRef.current?.abort();
+      hashRunRef.current = null;
+    };
   }, [loadRun]);
 
   // Only a new session starts a subscription. A reset replaces the whole
@@ -181,28 +189,31 @@ export function App(): JSX.Element {
     return [...filteredEvents, ...extra].sort((a, b) => a.seq - b.seq);
   }, [filteredEvents, events, filters]);
 
-  const visibleEventIds = useMemo(() => new Set(patchedEvents.map((e) => e.id)), [patchedEvents]);
+  const visibleEventIds = useMemo(
+    () => filters.active.size ? new Set(patchedEvents.map((e) => e.id)) : null,
+    [filters.active.size, patchedEvents],
+  );
   const hiddenMatchCount = useMemo(() => {
-    if (filters.active.size === 0 || matches.length === 0) return 0;
+    if (!visibleEventIds || matches.length === 0) return 0;
     let n = 0;
     for (const m of matches) {
       if (!visibleEventIds.has(m.eventId)) n++;
     }
     return n;
-  }, [filters.active.size, matches, visibleEventIds]);
+  }, [matches, visibleEventIds]);
 
   // Stepping to a match scrolls the trajectory to its row; if active filters
   // hide that event, clear the filters so the jump lands on a visible row.
   const jumpToMatch = useCallback(
     (m: SearchMatch, openRawIfTruncated = false) => {
-      if (filters.active.size > 0 && !visibleEventIds.has(m.eventId)) {
+      if (visibleEventIds && !visibleEventIds.has(m.eventId)) {
         setFilters({ active: new Set() });
       }
       setSelectedEventId(m.eventId);
       if (openRawIfTruncated && m.matchedInRaw) setInspectorOpen(true);
       setAutoScrollSeq((n) => n + 1);
     },
-    [filters.active.size, visibleEventIds],
+    [visibleEventIds],
   );
 
   const stepMatch = useCallback(
@@ -226,22 +237,16 @@ export function App(): JSX.Element {
     [matches, jumpToMatch],
   );
 
-  const selectedEvent = useMemo(() => events.find((e) => e.id === selectedEventId) ?? null, [events, selectedEventId]);
+  const selectedEvent = useMemo(
+    () => selectedEventId ? events.find((e) => e.id === selectedEventId) ?? null : null,
+    [events, selectedEventId],
+  );
 
   const onSelectEvent = useCallback((eventId: string) => {
     setSelectedEventId(eventId);
     setInspectorOpen(true);
     setAutoScrollSeq((n) => n + 1);
   }, []);
-
-  const jumpToEvent = useCallback(
-    (eventId: string) => {
-      setSelectedEventId(eventId);
-      setInspectorOpen(true);
-      setAutoScrollSeq((n) => n + 1);
-    },
-    [],
-  );
 
   const onToggleFilter = useCallback((id: string) => {
     setFilters((prev) => {
@@ -295,7 +300,7 @@ export function App(): JSX.Element {
         sessions={sessions}
         selectedId={selectedId}
         onSelect={loadRun}
-        onRefresh={() => void loadLibrary(true)}
+        onRefresh={refreshLibrary}
         refreshing={refreshing}
         onImport={onImport}
       />
@@ -324,7 +329,7 @@ export function App(): JSX.Element {
               onShowFiles={() => setFilesOpen(!filesOpen)}
               filesOpen={filesOpen}
             />
-            <Timeline spans={spans} onSelect={jumpToEvent} matchEventIds={matchEventIds} activeMatchId={activeMatch?.eventId ?? null} />
+            <Timeline spans={spans} onSelect={onSelectEvent} matchEventIds={matchEventIds} activeMatchId={activeMatch?.eventId ?? null} />
             <FilterBar
               filters={filters}
               onToggle={onToggleFilter}
@@ -341,6 +346,7 @@ export function App(): JSX.Element {
               shown={patchedEvents.length}
             />
             <Trajectory
+              runId={run.id}
               events={patchedEvents}
               selectedEventId={selectedEventId}
               onSelect={onSelectEvent}
@@ -355,7 +361,7 @@ export function App(): JSX.Element {
       </main>
       {(inspectorOpen || filesOpen) && (
         <aside className="right-panel">
-          {filesOpen && <FilesPanel fileChanges={fileChanges} onJump={jumpToEvent} />}
+          {filesOpen && <FilesPanel fileChanges={fileChanges} onJump={onSelectEvent} />}
           {inspectorOpen && (
             <Inspector run={run!} event={selectedEvent} onClose={() => setInspectorOpen(false)} />
           )}

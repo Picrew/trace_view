@@ -46,11 +46,16 @@ function JsonNode({ data, name, depth, defaultOpen }: { data: unknown; name?: st
   }
 
   const isArr = Array.isArray(data);
-  const entries: Array<[string | number, unknown]> = isArr
-    ? (data as unknown[]).map((v, i) => [i, v])
-    : Object.entries(data as Record<string, unknown>);
+  const keys = isArr ? [] : Object.keys(data);
+  const count = isArr ? data.length : keys.length;
+  const entries: Array<[string | number, unknown]> = [];
+  if (open) {
+    for (let i = 0; i < Math.min(count, 500); i++) {
+      entries.push(isArr ? [i, data[i]] : [keys[i], (data as Record<string, unknown>)[keys[i]]]);
+    }
+  }
 
-  if (entries.length === 0) {
+  if (count === 0) {
     return (
       <div className="jv-line">
         <span className="jv-toggle-sp" />
@@ -60,7 +65,7 @@ function JsonNode({ data, name, depth, defaultOpen }: { data: unknown; name?: st
     );
   }
 
-  const summary = isArr ? `${entries.length} items` : `${entries.length} keys`;
+  const summary = isArr ? `${count} items` : `${count} keys`;
   return (
     <div className="jv-node" style={{ marginLeft: depth === 0 ? 0 : 12 }}>
       <div className="jv-line">
@@ -82,10 +87,10 @@ function JsonNode({ data, name, depth, defaultOpen }: { data: unknown; name?: st
       {open && (
         <>
           <div className="jv-children">
-            {entries.slice(0, 500).map(([k, v]) => (
+            {entries.map(([k, v]) => (
               <JsonNode key={String(k)} data={v} name={isArr ? undefined : String(k)} depth={depth + 1} defaultOpen={depth + 1 < 2} />
             ))}
-            {entries.length > 500 && <div className="jv-truncated">… {entries.length - 500} more not shown</div>}
+            {count > 500 && <div className="jv-truncated">… {count - 500} more not shown</div>}
           </div>
           <div className="jv-line">
             <span className="jv-toggle-sp" />
@@ -97,14 +102,14 @@ function JsonNode({ data, name, depth, defaultOpen }: { data: unknown; name?: st
   );
 }
 
-export function CopyButton({ text, label = 'Copy' }: { text: string; label?: string }): JSX.Element {
+export function CopyButton({ text, label = 'Copy' }: { text: string | (() => string); label?: string }): JSX.Element {
   const [done, setDone] = useState(false);
   return (
     <button
       className="copy-btn"
       onClick={async () => {
         try {
-          await navigator.clipboard.writeText(text);
+          await navigator.clipboard.writeText(typeof text === 'function' ? text() : text);
           setDone(true);
           setTimeout(() => setDone(false), 1200);
         } catch {
