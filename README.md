@@ -12,14 +12,14 @@
 |---|---|
 | **Native App** | macOS 原生应用窗口(AppKit + WKWebView):双击即用,有 Dock 图标和菜单栏;同一 server 期间任意浏览器访问 `127.0.0.1:7860` 亦可,两边共存 |
 | **Providers** | Claude Code(`~/.claude/projects`)、Codex CLI(`~/.codex/sessions` + `archived_sessions`,支持 v0/v1/0.148 三代格式,含压缩的 `.jsonl.zst` 归档)、OpenCode(`~/.local/share/opencode/storage`,session/message/part 三层存储自动聚合)、pi(`~/.pi/agent/sessions`)、Antigravity 桌面客户端与 CLI(`~/.gemini/antigravity/conversations` + `~/.gemini/antigravity-cli/conversations`,SQLite + protobuf 自动解码,含 WAL 与官方标题)、通用 `.jsonl`/`.ndjson`/`.db` 手动导入 |
-| **Session Library** | 自动扫描本地会话,provider 过滤、搜索、按日期分组、live 会话标记 |
+| **Session Library** | 按来源、标题、项目、文件名和分支过滤，按日期分组。窗口内保留最近 20 个会话的阅读位置、展开项、筛选和搜索状态 |
 | **Trajectory** | 虚拟滚动的完整轨迹:user/assistant/reasoning/tool call+result/system/error/compaction/unknown,连续工具调用自动聚合,可展开 |
 | **Request Boundaries** | 每个 model request 一条分隔线(带模型名与耗时)——看清一个 run 到底拆了多少次真实请求 |
 | **Synthetic 识别** | `(continuing)`、compact-summary、isMeta、injected 等 harness 合成消息全部标出,方便研究 harness 行为 |
 | **Timeline** | Canvas 多 track 时间线(Model / Bash / Read / Edit / MCP…),zoom / pan / hover tooltip / 点击跳转事件 |
 | **Search** | 服务端全文搜索:消息、完整工具参数、命令、完整原始输出(含截断长输出)、路径、request id。Live 会话只检索追加内容，重载后重新匹配 |
-| **Filters** | 14 个过滤 chip(User / Assistant / Reasoning / Tools / Bash / Read / Edit / MCP / Errors / Synthetic / …) |
-| **Inspector** | 点击任意事件:元数据表、工具参数/结果、按需加载的原始 JSON(可折叠树 + copy) |
+| **Filters** | 常用及已启用的筛选保持可见，其余选项从 More 展开。Errors 同时显示调用和结果，点击顶部错误数可逐项定位 |
+| **Inspector** | 工具行点击展开，按 Inspect call 或 Inspect result 打开右栏，查看元数据和可复制的原始 JSON |
 | **Files Changed** | 文件变更列表(±行数),点击跳回产生修改的 trace event |
 | **Live Tail** | 通过 fs.watch 与 SSE 跟踪会话。断线后自动校对版本，文件被截断或替换时重载 |
 | **Token/Stats** | duration、requests、events、tools、commands、errors、synthetic、tokens(in/out/cache-read/cache-write/reasoning) |
@@ -72,7 +72,8 @@ npm run dev        # vite(5173,代理 /api)+ tsx watch
 测试与检查:
 
 ```bash
-npm test           # 106 个测试(parsers / run-builder / API / UI 渲染 / live tail / 稳定性回归)
+npm run test:navigation  # 构建并运行独立的浏览器回归，默认使用 macOS Chrome，可通过 CHROME_PATH 指定路径
+npm test           # 114 个测试(parsers / run-builder / API / UI 渲染 / live tail / 稳定性回归)
 npm run typecheck  # server + web 双 tsconfig
 npx tsx scripts/e2e-check.ts  # 真实浏览器 e2e(需 Chrome)
 node scripts/bench-parse.ts    # 用本机最大的真实 trace 跑解析基准
