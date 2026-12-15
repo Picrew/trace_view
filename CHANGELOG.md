@@ -4,6 +4,14 @@ All notable changes to Trace Review. 每个版本的完整发布说明见 [`docs
 
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/);`0.0.x` 阶段属于早期开发,接口与存储格式可能变动。
 
+## [0.0.26] — 2026-12-15
+
+### Added
+- 点击 Harbor Import 先打开离线格式说明。可切换预览并复制 ATIF、原生消息和批量 JSONL 示例，再从面板底部选择文件。
+- 新增[中文导入指南和可用样例](docs/harbor/README.md)。保留侧栏拖放、来源筛选和 `+` 通用导入。
+
+[完整发布说明](docs/releases/v0.0.26.md)
+
 ## [0.0.25] — 2026-12-15
 
 ### Changed
