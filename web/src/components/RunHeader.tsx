@@ -28,7 +28,15 @@ export function RunHeader({
         </div>
         <div className="run-sub">
           <span className="run-provider">{PROVIDER_LABEL[run.provider] ?? run.provider}</span>
-          <span title={run.cwd ?? ''}>{run.project}</span>
+          {run.harbor && (
+            <>
+              <span className="harbor-label">{run.harbor.format} · {run.harbor.steps} steps</span>
+              {run.harbor.reward !== undefined && <span className="harbor-reward">Reward {run.harbor.reward}</span>}
+              {run.harbor.status && <span>{run.harbor.status}</span>}
+              {run.harbor.agent && <span>{run.harbor.agent}</span>}
+            </>
+          )}
+          <span title={run.harbor ? run.project : run.cwd ?? ''}>{run.project}</span>
           {run.gitBranch && (
             <span className="git-branch" title={run.gitRepo ?? ''}>
               <IconBranch size={12} />
@@ -42,7 +50,7 @@ export function RunHeader({
           ))}
           {run.models.length > 0 && <span className="run-models">{run.models.join(' · ')}</span>}
           {run.costUSD !== undefined && (
-            <span className="run-cost" title="Session cost (cost-state)">${run.costUSD.toFixed(2)}</span>
+            <span className="run-cost" title="Reported session cost">${run.costUSD.toFixed(2)}</span>
           )}
           {run.linesAdded !== undefined && run.linesRemoved !== undefined && (
             <span className="run-lines" title="Lines added / removed (cost-state)">
@@ -63,9 +71,9 @@ export function RunHeader({
               </a>
             ) : null,
           )}
-          <span className="run-range">
-            {fmtDateTime(run.startedAt)} → {runDateTimeEnd(run)}
-          </span>
+          {(!run.harbor || run.startedAt) && (
+            <span className="run-range">{fmtDateTime(run.startedAt)} → {runDateTimeEnd(run)}</span>
+          )}
         </div>
       </div>
       <div className="run-stats">

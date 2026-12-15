@@ -93,7 +93,7 @@ function eventHaystack(e: TraceEvent): string {
     case 'file_change':
       return e.path;
     case 'turn_boundary':
-      return `request ${e.requestIndex + 1} ${e.model ?? ''} ${e.turnId ?? ''}`;
+      return `request ${e.requestIndex + 1} ${e.stepId ? 'step ' + e.stepId : ''} ${e.model ?? ''} ${e.turnId ?? ''}`;
     default:
       return `${(e as any).rawType ?? ''} ${(e as any).note ?? ''}`;
   }

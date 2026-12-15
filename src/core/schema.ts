@@ -11,7 +11,7 @@
  *    a full re-parse.
  */
 
-export type TraceProvider = 'claude-code' | 'codex' | 'opencode' | 'pi' | 'agy' | 'generic';
+export type TraceProvider = 'claude-code' | 'codex' | 'opencode' | 'pi' | 'agy' | 'harbor' | 'generic';
 
 /** Bump when parser output semantics change in a way consumers must know about. */
 export const PARSER_VERSION = 5;
@@ -62,6 +62,8 @@ export interface BaseEvent {
   timestampMs?: number;
   /** Tool duration, request span, … (estimated when source doesn't provide it). */
   durationMs?: number;
+  /** Source step number in an imported trajectory. */
+  stepId?: string;
   /** Agent group: 'main' or 'agent:<…>' for sidechains / subagents. */
   agentId: string;
   /** Model request identifier (Claude: derived; Codex: turn_id). */
@@ -185,6 +187,7 @@ export interface ToolResultEvent extends BaseEvent {
 
 export interface SystemEvent extends BaseEvent {
   kind: 'system';
+  truncated?: boolean;
   subtype?: string;
   text?: string;
   level?: 'info' | 'warn' | 'error';
@@ -324,7 +327,30 @@ export interface TimelineSpan {
   isError?: boolean;
 }
 
+export interface HarborInfo {
+  format: string;
+  fileName: string;
+  record?: number;
+  steps: number;
+  sessionId?: string;
+  trajectoryId?: string;
+  agent?: string;
+  reward?: number;
+  status?: string;
+  durationMs?: number;
+}
+
+export interface HarborImportResult {
+  fileName: string;
+  imported: number;
+  duplicates: number;
+  skipped: number;
+  issues: string[];
+  firstId?: string;
+}
+
 export interface TraceRun {
+  harbor?: HarborInfo;
   /** `<provider>:<sha1(filePath)>[:sessionId]` */
   id: string;
   provider: TraceProvider;
@@ -362,6 +388,7 @@ export interface TraceRun {
 
 /** Lightweight listing record used by the Session Library. */
 export interface SessionSummary {
+  harbor?: HarborInfo;
   id: string;
   provider: TraceProvider;
   title: string;

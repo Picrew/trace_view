@@ -15,6 +15,7 @@
 //
 
 import AppKit
+import UniformTypeIdentifiers
 @preconcurrency import WebKit
 
 // MARK: - Constants
@@ -354,6 +355,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let wv = WKWebView(frame: content.bounds, configuration: config)
         wv.autoresizingMask = [.width, .height]
         wv.navigationDelegate = self
+        wv.uiDelegate = self
         wv.allowsMagnification = true
         content.addSubview(wv)
         webView = wv
@@ -452,6 +454,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func reloadPage(_ sender: Any?) {
         guard let wv = webView, wv.url != nil else { return }
         wv.reload()
+    }
+}
+
+// WKWebView needs a native open panel for the Harbor file input.
+extension AppDelegate: WKUIDelegate {
+    func webView(_ webView: WKWebView,
+                 runOpenPanelWith parameters: WKOpenPanelParameters,
+                 initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping ([URL]?) -> Void) {
+        guard let window = webView.window else { completionHandler(nil); return }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = parameters.allowsMultipleSelection
+        panel.allowedContentTypes = ["json", "jsonl"].compactMap { UTType(filenameExtension: $0) }
+        panel.beginSheetModal(for: window) { result in
+            completionHandler(result == .OK ? panel.urls : nil)
+        }
     }
 }
 

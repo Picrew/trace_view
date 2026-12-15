@@ -131,6 +131,27 @@ export function App(): JSX.Element {
     </div>
   );
 
+  const openHarbor = useCallback((id: string) => {
+    void loadLibrary();
+    void loadRun(id);
+  }, [loadLibrary, loadRun]);
+
+  const removeHarbor = useCallback((ids: string[]) => {
+    const removed = new Set(ids);
+    setSessions(prev => prev.filter(session => !removed.has(session.id)));
+    for (const id of ids) history.current.delete(id);
+    if (selectedId && removed.has(selectedId)) {
+      loadRunRef.current?.abort();
+      hashRunRef.current = null;
+      window.history.replaceState(null, '', window.location.pathname + window.location.search);
+      setSelectedId(null);
+      setSnapshot(null);
+      setReading(null);
+      setLoading(false);
+      setLoadError(null);
+    }
+  }, [selectedId]);
+
   const emptyState = (
     <div className="empty-state">
       <div className="empty-logo">
@@ -138,7 +159,7 @@ export function App(): JSX.Element {
       </div>
       <h2>Agent Run Inspector</h2>
       <p>
-        Select a session from the library, or import a trace by path.
+        Select a session or use <strong>+</strong> to import a trace by path or open Harbor rollouts.
         <br />
         Claude Code sessions come from <span className="mono">~/.claude/projects</span>, Codex from{' '}
         <span className="mono">~/.codex/sessions</span>,
@@ -165,6 +186,8 @@ export function App(): JSX.Element {
         onRefresh={refreshLibrary}
         refreshing={refreshing}
         onImport={onImport}
+        onHarbor={openHarbor}
+        onRemoved={removeHarbor}
       />
       {snapshot && reading ? (
         <RunView key={snapshot.run.id} snapshot={snapshot} reading={reading}>{banner}</RunView>

@@ -417,7 +417,7 @@ function BoundaryRow({ e, selected, onSelect }: { selected: boolean; e: Extract<
   return (
     <div className={`row boundary-row ${selected ? 'selected' : ''}`} onClick={() => onSelect(e.id)}>
       <span className="boundary-label">
-        <span className="boundary-tag">Request {e.requestIndex + 1}</span>
+        <span className="boundary-tag">{e.stepId ? `Step ${e.stepId}` : `Request ${e.requestIndex + 1}`}</span>
         <span className="boundary-meta">
           {e.model ? ` · ${e.model}` : ''}
           {params.length > 0 ? ` · ${params.join(' · ')}` : ''}
@@ -605,12 +605,16 @@ function ToolRow({
             <span className="tool-status err">{result.exitCode ? `exit ${result.exitCode}` : 'error'}</span>
           ) : result?.source.provider === 'codex' && result.resultKind === 'bash' && result.isError === undefined ? (
             <span className="tool-status pending" title="Exit status unavailable">?</span>
+          ) : result?.source.provider === 'harbor' && result.isError === undefined ? (
+            <span className="tool-status pending" title="Observation recorded, status unknown">result</span>
           ) : result ? (
             <span className="tool-status ok" title="Succeeded">
               <IconCheck size={12} />
             </span>
           ) : (
-            <span className="tool-status pending" title="Pending">…</span>
+            <span className="tool-status pending" title={call?.source.provider === 'harbor' ? 'No recorded observation' : 'Pending'}>
+              {call?.source.provider === 'harbor' ? 'no result' : '…'}
+            </span>
           )}
           <span className="tool-chevron">
             <IconChevron size={12} className={`chev ${expanded ? 'open' : ''}`} />

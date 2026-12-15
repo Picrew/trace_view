@@ -1,5 +1,6 @@
 import type {
   EventLoc,
+  HarborInfo,
   TraceEvent,
   TraceProvider,
   TraceUsage,
@@ -7,6 +8,7 @@ import type {
 
 /** Metadata accumulated while parsing; becomes the TraceRun after finalize. */
 export interface ParserMeta {
+  harbor?: HarborInfo;
   sessionId?: string;
   /** Definitive title (user-set "custom-title" in Claude Code). */
   title?: string;

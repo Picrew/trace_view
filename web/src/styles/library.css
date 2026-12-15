@@ -296,3 +296,77 @@
 .session-item.active .session-model {
   color: var(--text-2);
 }
+
+/* Explicit offline imports share the existing sidebar and its provider filter. */
+.provider-harbor { --provider-color: var(--edit); }
+.import-box {
+  max-height: 45vh;
+  overflow-y: auto;
+  flex-shrink: 0;
+}
+.harbor-import {
+  margin-top: 10px;
+  border-top: 1px solid var(--border);
+  padding: 10px 0 4px;
+}
+.harbor-drop {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  align-items: flex-start;
+  padding: 10px;
+  width: 100%;
+  background: var(--raised);
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--r-sm);
+  text-align: left;
+  font-size: var(--fs-xs);
+  color: var(--muted);
+}
+.harbor-drop > * {
+  pointer-events: none;
+  overflow-wrap: anywhere;
+}
+.harbor-drop strong {
+  font-size: var(--fs-sm);
+  color: var(--text);
+  font-weight: 550;
+}
+.harbor-drop:hover, .harbor-drop.over {
+  border-color: var(--accent);
+  background: var(--accent-tint);
+}
+.harbor-report {
+  margin: 8px 2px 0;
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+.harbor-issue {
+  margin-top: 4px;
+  color: var(--tool);
+}
+.harbor-selection {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: var(--fs-xs);
+  color: var(--muted);
+  padding: 7px 14px;
+  border-bottom: 1px solid var(--border);
+}
+.harbor-selection span { margin-right: auto; }
+.harbor-selection button:hover { color: var(--text); }
+.harbor-selection .danger { color: var(--error); }
+.harbor-reward {
+  color: var(--muted);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.harbor-remove-actions {
+  display: flex;
+  width: 100%;
+  justify-content: space-between;
+}

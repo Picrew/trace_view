@@ -1,4 +1,5 @@
 export type {
+  HarborImportResult,
   TraceProvider,
   ToolCategory,
   SyntheticKind,
