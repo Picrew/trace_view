@@ -2,7 +2,15 @@
 
 All notable changes to Trace Review. 每个版本的完整发布说明见 [`docs/releases/`](docs/releases/)。
 
-版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/);`0.0.x` 阶段属于早期开发,接口与存储格式可能变动。
+版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。`0.x` 阶段的接口与存储格式可能变动。
+
+## [0.1.0] — 2026-12-16
+
+### Release
+- 将 v0.0.24 至 v0.0.26 的 Harbor 离线导入、格式示例和本地会话查看功能整合为 v0.1.0 正式版。支持 Harbor 标准 ATIF 轨迹，也可批量导入研究用的 JSON 和 JSONL 文件。
+- 从 v0.0.26 升级时，已有会话和离线副本无需迁移。解析、存储和界面行为保持不变。
+
+[完整发布说明](docs/releases/v0.1.0.md)
 
 ## [0.0.26] — 2026-12-15
 

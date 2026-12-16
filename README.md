@@ -1,8 +1,8 @@
 # Trace Review
 
-**Local-first Agent Trace Review** — 一个用来查看、搜索、调试和 review Coding Agent 完整运行轨迹的开发者工具。
+**Trace Review** 在本机查看和搜索 AI Agent 的运行轨迹。你可以回看 Claude Code、Codex 等编程工具的本地会话，也可以离线导入 Harbor 标准 ATIF 轨迹，复盘研究和评测中的 rollout。
 
-不是聊天记录查看器,而是 **Agent Run Inspector**:准确呈现 Agent "实际上是怎么运行的",而不只是它"说了什么"。
+从一条失败的命令出发，展开工具参数和返回值，沿时间线查看 Agent 接下来做了什么。第一次使用 Harbor 可以从[导入指南和示例文件](docs/harbor/README.md)开始。
 
 ![screenshot](docs/images/screenshot-v0.0.18.png)
 
