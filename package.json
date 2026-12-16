@@ -1,7 +1,7 @@
 {
   "name": "trace-review",
-  "version": "0.0.26",
-  "description": "Local-first Agent Trace Review — inspect, search and review coding agent traces (Claude Code, Codex, generic JSONL). All data stays local.",
+  "version": "0.1.0",
+  "description": "Inspect and search local coding agent sessions and offline Harbor ATIF trajectories. All data stays local.",
   "type": "module",
   "license": "MIT",
   "bin": {
