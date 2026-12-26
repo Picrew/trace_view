@@ -3,6 +3,7 @@ import { appendFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { parseTraceFile, summarizeTraceFile } from '../src/core/run-builder.js';
+import { createTraceReviewServer } from '../src/server/index.js';
 import { searchRun } from '../src/server/api.js';
 import { defaultDirs, Library } from '../src/server/scanner.js';
 
@@ -21,6 +22,50 @@ describe('trace content and source identity', () => {
   afterEach(async () => {
     process.env.HOME = home;
     await rm(tmp, { recursive: true, force: true });
+  });
+
+  it('rejects stale detail, raw and search reads after a rewrite but tolerates eviction', async () => {
+    await writeFile(file, lines({ role: 'user', content: 'original' }));
+    const server = await createTraceReviewServer({ port: 0, extraDirs: [tmp] });
+    try {
+      const base = 'http://127.0.0.1:' + server.port + '/api';
+      const { sessions } = await (await fetch(base + '/library')).json();
+      const run = base + '/runs/' + encodeURIComponent(sessions[0].id);
+      const { generation } = await (await fetch(run + '/snapshot')).json();
+      expect(generation).toBeTruthy();
+      const headers = { 'X-Trace-Generation': generation };
+      server.cache.clear();
+      expect((await fetch(run + '/raw/e0', { headers })).status).toBe(200);
+      await writeFile(file, lines({ role: 'user', content: 'replacement' }));
+      for (const route of ['/raw/e0', '/events/e0', '/search?q=replacement']) {
+        expect((await fetch(run + route, { headers })).status).toBe(409);
+      }
+      const fresh = await (await fetch(run + '/snapshot')).json();
+      expect(fresh.generation).not.toBe(generation);
+      expect(fresh.events[0].text).toBe('replacement');
+    } finally {
+      server.close();
+      server.server.closeAllConnections();
+    }
+  });
+
+  it('returns a resumable cursor at page boundaries and excludes newer live events', async () => {
+    await writeFile(file, lines(...Array.from({ length: 270 }, (_, i) => ({ role: 'user', content: 'case-' + i }))));
+    const server = await createTraceReviewServer({ port: 0, extraDirs: [tmp] });
+    try {
+      const base = 'http://127.0.0.1:' + server.port + '/api';
+      const { sessions } = await (await fetch(base + '/library')).json();
+      const url = base + '/runs/' + encodeURIComponent(sessions[0].id) + '/search?q=case-&limit=200&until=259';
+      const first = await (await fetch(url)).json();
+      expect(first).toMatchObject({ truncated: true, through: 199 });
+      const second = await (await fetch(url + '&after=' + first.through)).json();
+      expect(second).toMatchObject({ truncated: false, through: 259 });
+      expect(second.matches).toHaveLength(60);
+      expect(second.matches[0].seq).toBe(200);
+    } finally {
+      server.close();
+      server.server.closeAllConnections();
+    }
   });
 
   it('counts Codex commands and uses exit codes instead of keywords in stdout', async () => {

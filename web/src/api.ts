@@ -22,6 +22,7 @@ export interface RunDetail {
 export interface RunSnapshot extends RunDetail {
   events: TraceEvent[];
   revision: string;
+  generation: string;
 }
 
 export interface SearchMatch {
@@ -34,6 +35,24 @@ export interface SearchMatch {
   matchedInRaw?: boolean;
 }
 
+export class ApiError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
+
+export function readFailure(error: unknown): string {
+  if (error instanceof ApiError) {
+    if (error.status === 409) return 'Trace changed on disk. Reload to continue.';
+    if (error.status === 404) return 'Source unavailable. Check the file and retry.';
+  }
+  return 'Could not read the trace. Check the local server and retry.';
+}
+
+function readOptions(generation: string, signal: AbortSignal): RequestInit {
+  return { signal, headers: { 'X-Trace-Generation': generation } };
+}
+
 async function json<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init);
   if (!res.ok) {
@@ -44,7 +63,7 @@ async function json<T>(url: string, init?: RequestInit): Promise<T> {
     } catch {
       /* ignore */
     }
-    throw new Error(message);
+    throw new ApiError(res.status, message);
   }
   return (await res.json()) as T;
 }
@@ -52,15 +71,16 @@ async function json<T>(url: string, init?: RequestInit): Promise<T> {
 export const api = {
   library: (refresh = false) => json<LibraryResponse>(`/api/library${refresh ? '?refresh=1' : ''}`),
   snapshot: (runId: string, signal: AbortSignal) => json<RunSnapshot>(`/api/runs/${encodeURIComponent(runId)}/snapshot?view=compact`, { signal }),
-  event: (runId: string, eventId: string, signal: AbortSignal) =>
-    json<TraceEvent>(`/api/runs/${encodeURIComponent(runId)}/events/${encodeURIComponent(eventId)}`, { signal }),
-  raw: (runId: string, eventId: string, signal: AbortSignal) =>
+  event: (runId: string, eventId: string, generation: string, signal: AbortSignal) =>
+    json<TraceEvent>(`/api/runs/${encodeURIComponent(runId)}/events/${encodeURIComponent(eventId)}`, readOptions(generation, signal)),
+  raw: (runId: string, eventId: string, generation: string, signal: AbortSignal) =>
     json<{ event: TraceEvent; raw: unknown }>(
-      `/api/runs/${encodeURIComponent(runId)}/raw/${encodeURIComponent(eventId)}`, { signal },
+      `/api/runs/${encodeURIComponent(runId)}/raw/${encodeURIComponent(eventId)}`, readOptions(generation, signal),
     ),
-  search: (runId: string, q: string, after: number, limit: number, signal: AbortSignal) =>
+  search: (runId: string, q: string, after: number, until: number, generation: string, signal: AbortSignal) =>
     json<{ query: string; matches: SearchMatch[]; truncated: boolean; through: number }>(
-      `/api/runs/${encodeURIComponent(runId)}/search?q=${encodeURIComponent(q)}&limit=${limit}&after=${after}`, { signal },
+      `/api/runs/${encodeURIComponent(runId)}/search?q=${encodeURIComponent(q)}&limit=200&after=${after}&until=${until}`,
+      readOptions(generation, signal),
     ),
   importHarbor: (file: File) =>
     json<{ results: HarborImportResult[] }>(`/api/import/harbor?name=${encodeURIComponent(file.name)}`, {
@@ -109,7 +129,7 @@ export function mergeBatches(previous: RunSnapshot, batches: Batch[]): RunSnapsh
   }
   let events = appended.length ? previous.events.concat(appended) : previous.events;
   if (updates.size) events = events.map((event) => updates.get(event.seq) ?? event);
-  return { revision: previous.revision, run, spans, fileChanges, events };
+  return { revision: previous.revision, generation: previous.generation, run, spans, fileChanges, events };
 }
 
 export function openStream(

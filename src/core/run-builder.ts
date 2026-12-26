@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { Buffer } from 'node:buffer';
 import { sourceStamp, type SourceStamp } from './source-stamp.js';
@@ -32,6 +32,8 @@ import { emptyStats, oneLine, parseTimestampMs, runIdFor } from './util.js';
 
 /** Full parse result plus state kept alive for live tailing. */
 export interface ParseHandle {
+  /** Stable across verified appends and cache eviction of unchanged files. */
+  generation: string;
   /** Identity of this snapshot, including metadata-only updates. */
   revision: string;
   parsed: ParsedRun;
@@ -164,6 +166,7 @@ export async function parseTraceFile(
   });
 
   return {
+    generation: createHash('sha256').update(JSON.stringify([parsed.run.id, st.identity, st.size, st.mtimeMs])).digest('hex'),
     revision: randomUUID(),
     parsed,
     adapter,

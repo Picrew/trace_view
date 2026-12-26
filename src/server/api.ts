@@ -51,8 +51,8 @@ export function transportEvents(events: TraceEvent[], compact: boolean): TraceEv
 }
 
 /** Initial load and SSE resets share one consistent run snapshot. */
-export function runSnapshot({ revision, parsed }: ParseHandle, compact = false) {
-  return { ...parsed, revision, events: transportEvents(parsed.events, compact) };
+export function runSnapshot({ revision, generation, parsed }: ParseHandle, compact = false) {
+  return { ...parsed, revision, generation, events: transportEvents(parsed.events, compact) };
 }
 
 export interface SearchMatch {
@@ -197,7 +197,7 @@ function fullLineEvents(handle: ParseHandle, raw: string, events: TraceEvent[], 
 }
 
 /** Search in event order, dropping each source line before advancing to the next. */
-export async function searchRun(handle: ParseHandle, query: string, limit = 200, after = -1): Promise<SearchResult> {
+export async function searchRun(handle: ParseHandle, query: string, limit = 200, after = -1, until = Infinity): Promise<SearchResult> {
   const q = query.toLowerCase();
   const matches: SearchMatch[] = [];
   if (!q) return { matches, truncated: false };
@@ -208,8 +208,13 @@ export async function searchRun(handle: ParseHandle, query: string, limit = 200,
   let rawOffset = -1;
   let full: ReturnType<typeof fullLineEvents> | undefined;
   try {
-    const start = after < 0 ? 0 : events.findLastIndex(e => e.seq <= after) + 1;
-    for (let i = start; i < end; i++) {
+    let start = 0, high = end;
+    while (start < high) {
+      const mid = Math.floor((start + high) / 2);
+      if (events[mid].seq <= after) start = mid + 1;
+      else high = mid;
+    }
+    for (let i = start; i < end && events[i].seq <= until; i++) {
       const event = events[i];
       let hit = findInText(eventHaystack(event), q, qNorm);
       let matchedInRaw: boolean | undefined;

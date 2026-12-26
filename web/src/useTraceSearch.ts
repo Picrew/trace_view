@@ -1,87 +1,99 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { api, type SearchMatch } from './api.js';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { api, readFailure, type SearchMatch } from './api.js';
 
-const LIMIT = 200;
 const EMPTY: SearchMatch[] = [];
-
 interface Results {
   revision: string;
   query: string;
   through: number;
   matches: SearchMatch[];
-  truncated: boolean;
+  error?: string;
 }
 
-/** A revision starts a new search. Appends only extend the current result set.
- * Depend on whether work is pending, so a busy stream cannot starve a search.
+/** Read every page through the visible snapshot's high-water mark. Appends
+ * extend these results, including when a new result makes an old call
+ * visible under Errors. Changing filters never restarts disk I/O.
  */
 export function useTraceSearch(
-  runId: string | null,
-  revision: string | undefined,
+  runId: string,
+  revision: string,
+  generation: string,
   lastSeq: number,
   query: string,
+  visibleIds: ReadonlySet<string> | null,
   onFirstHit: (id: string) => void,
   initialMatchId?: string,
 ) {
-  // Filter changes must not restart a pending query on a busy live stream.
-  const firstHit = useRef(onFirstHit);
-  const resume = useRef(initialMatchId);
-  const initialQuery = useRef(query);
-  useLayoutEffect(() => { firstHit.current = onFirstHit; }, [onFirstHit]);
   const [result, setResult] = useState<Results | null>(null);
-  const [matchIndex, setMatchIndex] = useState(-1);
-  const [searching, setSearching] = useState(false);
-  const current = result?.revision === revision && result?.query === query ? result : null;
-  const pending = !current || (!current.truncated && lastSeq > current.through);
+  const [selectedId, setSelectedId] = useState(initialMatchId);
+  const current = result?.revision === revision && result.query === query ? result : null;
+  const pending = !!query && !current?.error && (!current || current.through < lastSeq);
+  // Don't abort an unfinished search each time a busy live run appends.
+  const latest = useRef(lastSeq);
+  useLayoutEffect(() => { latest.current = lastSeq; }, [lastSeq]);
 
   useEffect(() => {
-    if (initialQuery.current !== query) resume.current = undefined;
-    if (!runId || !revision || !query) {
+    if (!query) {
       setResult(null);
-      setMatchIndex(-1);
-      setSearching(false);
       return;
     }
-    if (!pending) {
-      setSearching(false);
-      return;
-    }
-    const previous = current?.matches ?? EMPTY;
+    if (!pending) return;
     const controller = new AbortController();
     const { signal } = controller;
-    setSearching(!current);
     const timer = setTimeout(async () => {
+      const until = latest.current;
+      let after = current?.through ?? -1;
+      const matches = current?.matches.slice() ?? [];
       try {
-        const page = await api.search(runId, query, current?.through ?? -1, Math.max(1, LIMIT - previous.length), signal);
-        if (signal.aborted) return;
-        const combined = previous.concat(page.matches);
-        setResult({
-          revision, query, through: page.through, matches: combined.slice(0, LIMIT),
-          truncated: page.truncated || combined.length > LIMIT,
-        });
-        if (!previous.length) {
-          const restored = combined.findIndex(m => m.eventId === resume.current);
-          resume.current = undefined;
-          setMatchIndex(restored >= 0 ? restored : combined.length ? 0 : -1);
-          if (combined.length && restored < 0) firstHit.current(combined[0].eventId);
+        while (!signal.aborted) {
+          const page = await api.search(runId, query, after, until, generation, signal);
+          if (signal.aborted) return;
+          if (page.through <= after && (page.truncated || until > after)) throw new Error('Search made no progress');
+          matches.push(...page.matches);
+          after = page.through;
+          if (!page.truncated) break;
         }
-      } catch {
-        if (!signal.aborted && !current) setMatchIndex(-1);
-      } finally {
-        if (!signal.aborted) setSearching(false);
+        if (!signal.aborted) setResult({ revision, query, through: after, matches });
+      } catch (e) {
+        if (!signal.aborted) setResult({ revision, query, through: after, matches, error: readFailure(e) });
       }
     }, current ? 0 : 250);
     return () => {
       clearTimeout(timer);
       controller.abort();
     };
-  }, [runId, revision, query, current, pending]);
+  }, [runId, generation, revision, query, current, pending]);
+
+  const all = current?.matches ?? EMPTY;
+  const matches = useMemo(() => visibleIds ? all.filter(m => visibleIds.has(m.eventId)) : all, [all, visibleIds]);
+  const index = useMemo(() => matches.findIndex(m => m.eventId === selectedId), [matches, selectedId]);
+  const matchIndex = index < 0 && matches.length ? 0 : index;
+  const firstHit = useRef(onFirstHit);
+  useLayoutEffect(() => { firstHit.current = onFirstHit; }, [onFirstHit]);
+  const resume = useRef(initialMatchId);
+  const located = useRef(false);
+  const previous = useRef({ query, revision });
+  useEffect(() => {
+    if (previous.current.query !== query || previous.current.revision !== revision) {
+      previous.current = { query, revision };
+      resume.current = undefined;
+      located.current = false;
+      setSelectedId(undefined);
+    }
+    if (located.current || !matches.length || current?.error) return;
+    located.current = true;
+    if (!resume.current || !matches.some(m => m.eventId === resume.current)) {
+      setSelectedId(matches[0].eventId);
+      firstHit.current(matches[0].eventId);
+    }
+  }, [query, revision, matches, current?.error]);
 
   return {
-    matches: current?.matches ?? EMPTY,
-    matchIndex: current ? matchIndex : -1,
-    setMatchIndex,
-    searching,
-    searchTruncated: current?.truncated ?? false,
+    matches, matchIndex,
+    setMatchIndex: (i: number) => setSelectedId(matches[i]?.eventId),
+    searching: pending && !current,
+    searchError: current?.error,
+    retrySearch: () => setResult(null),
+    hiddenMatchCount: all.length - matches.length,
   };
 }

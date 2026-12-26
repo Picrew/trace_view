@@ -1,6 +1,7 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { RunSnapshot } from './api.js';
 import { bookmark, filterEvents, isFailure, successfulRepeats, type Jump, type Reading } from './navigation.js';
+import { TraceSource } from './components/TraceSource.js';
 import { useTraceSearch } from './useTraceSearch.js';
 import { RunHeader } from './components/RunHeader.js';
 import { Timeline } from './components/Timeline.js';
@@ -9,12 +10,14 @@ import { Trajectory } from './components/Trajectory.js';
 import { Inspector } from './components/Inspector.js';
 import { FilesPanel } from './components/FilesPanel.js';
 
-export function RunView({ snapshot, reading, children }: {
+export function RunView({ snapshot, reading, reload, children }: {
   snapshot: RunSnapshot;
   reading: Reading;
+  reload: () => void;
   children: ReactNode;
 }): JSX.Element {
   const { run, events, spans, fileChanges, revision } = snapshot;
+  const source = useMemo(() => ({ generation: snapshot.generation, reload }), [snapshot.generation, reload]);
   const [filters, setFilters] = useState(reading.filters);
   const [search, setSearch] = useState(reading.search);
   const [selected, setSelected] = useState(reading.selected);
@@ -22,6 +25,7 @@ export function RunView({ snapshot, reading, children }: {
   const [filesOpen, setFilesOpen] = useState(reading.filesOpen);
   const [back, setBack] = useState(reading.back);
   const [jump, setJump] = useState<Jump>(() => ({ restore: bookmark(reading) }));
+  const searchOrigin = useRef<ReturnType<typeof bookmark>>();
   const inspectTrigger = useRef<HTMLElement | null>(null);
   const visible = useMemo(() => filterEvents(events, filters), [events, filters]);
   const visibleIds = useMemo(() => filters.size ? new Set(visible.map(e => e.id)) : null, [filters, visible]);
@@ -38,12 +42,11 @@ export function RunView({ snapshot, reading, children }: {
     setJump({ id });
   }, [visibleIds, filters, reading]);
 
-  const { matches, matchIndex, setMatchIndex, searching, searchTruncated } = useTraceSearch(
-    run.id, revision, events.at(-1)?.seq ?? -1, search.trim(), navigate, reading.matchId,
+  const { matches, matchIndex, setMatchIndex, searching, searchError, retrySearch, hiddenMatchCount } = useTraceSearch(
+    run.id, revision, snapshot.generation, events.at(-1)?.seq ?? -1, search.trim(), visibleIds, navigate, reading.matchId,
   );
   const activeMatch = matches[matchIndex];
   const matchEventIds = useMemo(() => new Set(matches.map(m => m.eventId)), [matches]);
-  const hiddenMatchCount = visibleIds ? matches.filter(m => !visibleIds.has(m.eventId)).length : 0;
   useLayoutEffect(() => {
     Object.assign(reading, { filters, search, selected, inspectorOpen, filesOpen, back, matchId: activeMatch?.eventId });
   }, [reading, filters, search, selected, inspectorOpen, filesOpen, back, activeMatch]);
@@ -82,11 +85,22 @@ export function RunView({ snapshot, reading, children }: {
     if (next) navigate(next.id);
   };
   const toggleFilter = (id: string) => {
+    searchOrigin.current = undefined;
     setBack(undefined);
     const next = new Set(filters);
     if (id === '__all') next.clear();
     else if (!next.delete(id)) next.add(id);
     setFilters(next);
+  };
+  const changeQuery = (value: string) => {
+    if (!search.trim() && value.trim()) searchOrigin.current = bookmark(reading);
+    if (!value.trim() && searchOrigin.current) {
+      const origin = searchOrigin.current;
+      setSelected(origin.selected);
+      setJump({ restore: origin });
+      searchOrigin.current = undefined;
+    }
+    setSearch(value);
   };
   const restore = () => {
     if (!back) return;
@@ -97,7 +111,7 @@ export function RunView({ snapshot, reading, children }: {
   };
 
   return (
-    <>
+    <TraceSource.Provider value={source}>
       <main className="main">
         {children}
         <RunHeader run={run} fileChanges={fileChanges} onNextError={nextError}
@@ -111,7 +125,7 @@ export function RunView({ snapshot, reading, children }: {
           onRestore={back && restore}
           restoreLabel={back?.filters.size ? 'Restore filters' : 'Back'}
           search={search}
-          onSearch={setSearch}
+          onSearch={changeQuery}
           matches={matches}
           matchIndex={matchIndex}
           onStepMatch={delta => {
@@ -119,7 +133,8 @@ export function RunView({ snapshot, reading, children }: {
           }}
           onSelectMatch={selectMatch}
           searching={searching}
-          searchTruncated={searchTruncated}
+          searchError={searchError}
+          retrySearch={retrySearch}
           hiddenMatchCount={hiddenMatchCount}
           total={events.length}
           shown={visible.length}
@@ -146,6 +161,6 @@ export function RunView({ snapshot, reading, children }: {
           )}
         </aside>
       )}
-    </>
+    </TraceSource.Provider>
   );
 }

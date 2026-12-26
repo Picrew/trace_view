@@ -130,7 +130,12 @@ try {
   await page.click('[aria-label="Close files"]');
   console.log('PASS compact layout, focus return, filtered file jump and restore');
 
-  await search('node-350.ts');
+  // Searches stay in the current scope. Clearing User explicitly allows tool matches.
+  await page.type('.search-box input', 'node-350.ts');
+  await page.waitForSelector('.search-empty');
+  assert.equal(await page.$eval('.filter-chip.on', el => el.textContent), 'User');
+  await page.click('.search-hidden-btn');
+  await visible('.match-excerpt mark', 'node-350.ts');
   await visible('.aggregate-body .tool-output', 'node-350.ts');
   const mounted = await page.$$eval('.aggregate-body .tool-header', els => els.length);
   assert.ok(mounted > 0 && mounted < 60);

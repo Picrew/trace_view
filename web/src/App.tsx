@@ -42,8 +42,6 @@ export function App(): JSX.Element {
     void loadLibrary();
   }, [loadLibrary]);
 
-  const refreshLibrary = useCallback(() => void loadLibrary(true), [loadLibrary]);
-
   const loadRun = useCallback(async (runId: string) => {
     loadRunRef.current?.abort();
     const request = new AbortController();
@@ -77,6 +75,12 @@ export function App(): JSX.Element {
       if (!request.signal.aborted) setLoading(false);
     }
   }, []);
+
+  const refreshLibrary = useCallback(async () => {
+    const id = hashRunRef.current;
+    await loadLibrary(true);
+    if (id && id === hashRunRef.current) void loadRun(id);
+  }, [loadLibrary, loadRun]);
 
   // Deep-link support: #run=<id> opens that run directly (bookmarks, tests).
   useEffect(() => {
@@ -177,7 +181,7 @@ export function App(): JSX.Element {
         onRemoved={removeHarbor}
       />
       {snapshot && reading ? (
-        <RunView key={snapshot.run.id} snapshot={snapshot} reading={reading}>{banner}</RunView>
+        <RunView key={snapshot.run.id} snapshot={snapshot} reading={reading} reload={refreshLibrary}>{banner}</RunView>
       ) : (
         <main className="main">
           {banner}
