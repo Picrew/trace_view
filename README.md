@@ -13,17 +13,20 @@
 | **Native App** | macOS 原生应用窗口(AppKit + WKWebView):双击即用,有 Dock 图标和菜单栏;同一 server 期间任意浏览器访问 `127.0.0.1:7860` 亦可,两边共存 |
 | **Providers** | Claude Code(`~/.claude/projects`)、Codex CLI(`~/.codex/sessions` + `archived_sessions`,支持 v0/v1/0.148 三代格式,含压缩的 `.jsonl.zst` 归档)、OpenCode(`~/.local/share/opencode/storage`,session/message/part 三层存储自动聚合)、pi(`~/.pi/agent/sessions`)、Antigravity 桌面客户端与 CLI(`~/.gemini/antigravity/conversations` + `~/.gemini/antigravity-cli/conversations`,SQLite + protobuf 自动解码,含 WAL 与官方标题)、通用 `.jsonl`/`.ndjson`/`.db` 手动导入 |
 | **Harbor** | 点 `Harbor Import` 查看格式示例并导入一个或多个 JSON / JSONL 文件，按 rollout 独立阅读、搜索和管理本地副本 |
-| **Session Library** | 按来源、标题、项目、文件名和分支过滤，按日期分组。窗口内保留最近 20 个会话的阅读位置、展开项、筛选和搜索状态 |
+| **Home** | 点左上角 Trace Review 返回首页，继续上次复盘，查看最近打开、收藏和近 5 分钟内更新的会话 |
+| **Session Library** | 搜索标题、项目、文件、分支、首句预览、模型或短 ID。可按来源、项目、模型和时间组合筛选，回车打开首条，点击定位按钮找回当前会话。连续同日同来源同项目重名记录默认展开，支持折叠 |
 | **Trajectory** | 虚拟滚动的完整轨迹:user/assistant/reasoning/tool call+result/system/error/compaction/unknown,连续工具调用自动聚合,可展开 |
 | **Request Boundaries** | 每个 model request 一条分隔线(带模型名与耗时)——看清一个 run 到底拆了多少次真实请求 |
 | **Synthetic 识别** | `(continuing)`、compact-summary、isMeta、injected 等 harness 合成消息全部标出,方便研究 harness 行为 |
-| **Timeline** | Canvas 多 track 时间线(Model / Bash / Read / Edit / MCP…),zoom / pan / hover tooltip / 点击跳转事件 |
-| **Search** | 服务端全文搜索:消息、完整工具参数、命令、完整原始输出(含截断长输出)、路径、request id。Live 会话只检索追加内容，重载后重新匹配 |
+| **Timeline** | 时间线支持缩放、平移、点击跳转和折叠。用 Prompts 查找每一轮用户消息，也可直达首条提问、首个错误和末轮回答 |
+| **Search** | ⌘F 检索当前筛选中的消息、工具参数、完整原始输出、路径和请求 ID。点击命中计数翻页，用 All +N 临时扩展到全部事件。Enter 和 Shift+Enter 跨页跳转，Esc 清空并返回原位置 |
 | **Filters** | 常用及已启用的筛选保持可见，其余选项从 More 展开。Errors 同时显示调用和结果，点击顶部错误数可逐项定位 |
 | **Inspector** | 工具行点击展开，按 Inspect call 或 Inspect result 打开右栏，查看元数据和可复制的原始 JSON |
 | **Files Changed** | 文件变更列表(±行数),点击跳回产生修改的 trace event |
 | **Live Tail** | 通过 fs.watch 与 SSE 跟踪会话。断线后自动校对版本，文件被截断或替换时重载 |
-| **Token/Stats** | duration、requests、events、tools、commands、errors、synthetic、tokens(in/out/cache-read/cache-write/reasoning) |
+| **Token/Stats** | Elapsed 为总时间跨度。Active 估算各请求内相距不超过 5 分钟的事件区间与成对工具调用的时长，重叠只计一次，缺少有效时间戳时显示 —。另有请求数、工具数、错误数和令牌用量 |
+
+侧栏右缘可拖动，双击恢复默认宽度。收藏和最近 20 条会话的阅读位置保存在当前应用或浏览器的本地存储里，搜索词仅在当前窗口会话内保留。首次打开历史会话从开头读起，近期活跃会话默认跟随末尾。来源文件有变化时，请使用 **Reload session** 同步正文、搜索和详情。
 
 **隐私**:完全本地运行(仅绑定 `127.0.0.1`),无 telemetry、无上传、无外部请求;本地变更接口校验本机 `Host` 与同源请求头,打开浏览器使用 `execFile` 独立传参。trace 内容(源码、密钥、prompt)一律视为不可信输入:Markdown 渲染采用 escape-first 策略,链接仅允许 http(s),JSON 树通过 React 节点渲染,全站唯一一处 `dangerouslySetInnerHTML` 的输入已先行全量转义。
 
@@ -105,7 +108,8 @@ curl -sS http://127.0.0.1:7860/api/import/harbor \
 ```bash
 npm run test:navigation  # 构建并运行独立的浏览器回归，默认使用 macOS Chrome，可通过 CHROME_PATH 指定路径
 npm run test:harbor      # 浏览器回归，覆盖格式预览、示例复制、多选、拖入、去重和本地路径导入
-npm test           # 126 个测试(parsers / run-builder / API / UI 渲染 / live tail / 稳定性回归)
+npm run test:workflow    # 浏览器回归，覆盖会话库、续读、长轨迹、分页检索和文件变化
+npm test           # 135 个测试(parsers / run-builder / API / UI 渲染 / live tail / 稳定性回归)
 npm run typecheck  # server + web 双 tsconfig
 npx tsx scripts/e2e-check.ts  # 真实浏览器 e2e(需 Chrome)
 node scripts/bench-parse.ts    # 用本机最大的真实 trace 跑解析基准

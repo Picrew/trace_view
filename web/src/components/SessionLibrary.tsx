@@ -1,10 +1,11 @@
-import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { forwardRef, memo, useCallback, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import type { SessionSummary } from '../types.js';
-import { PROVIDER_LABEL, dateGroup, fmtBytes, fmtDuration, fmtTokens, relativeTime } from '../format.js';
+import { dateMatches, libraryRows, matchesSession, sessionsById, sessionLabels } from '../library.js';
+import { PROVIDER_LABEL, fmtBytes, fmtDuration, fmtDateTime, relativeTime } from '../format.js';
 import { HarborImport, HarborSelection } from './HarborImport.js';
 import { LocalImport } from './LocalImport.js';
-import { IconPlus, IconRefresh, IconSearch } from './Icons.js';
+import { IconChevron, IconClose, IconFilters, IconHome, IconLocate, IconPlus, IconRefresh, IconSearch, IconStar } from './Icons.js';
 
 const PROVIDER_ORDER: string[] = ['claude-code', 'codex', 'opencode', 'pi', 'generic', 'agy'];
 const PROVIDER_ABBR: Record<string, string> = {
@@ -18,48 +19,75 @@ const PROVIDER_ABBR: Record<string, string> = {
 };
 
 // One fixed three-line row, plus a sticky heading at each date boundary.
+const EMPTY: string[] = [];
 const ROW_HEIGHT = 74;
 const HEADER_HEIGHT = 35;
 
-export const SessionLibrary = memo(function SessionLibrary({
-  sessions,
-  selectedId,
-  onSelect,
-  onRefresh,
-  refreshing,
-  onImported,
-  onRemoved,
-}: {
+export interface LibraryActions {
+  reveal(id: string): void;
+  openLocal(): void;
+  openHarbor(): void;
+}
+interface Props {
   sessions: SessionSummary[];
   selectedId: string | null;
   onSelect: (id: string) => void;
   onRefresh: () => void;
   refreshing: boolean;
+  failed?: boolean;
   onImported: (id?: string) => void;
   onRemoved: (ids: string[]) => void;
-}): JSX.Element {
+  recent?: string[];
+  favorites?: string[];
+  onFavorite?: (id: string) => void;
+  onHome?: () => void;
+  width?: number;
+  onResize?: (width: number) => void;
+}
+
+export const SessionLibrary = memo(forwardRef<LibraryActions, Props>(function SessionLibrary({
+  sessions, selectedId, onSelect, onRefresh, refreshing, failed, onImported, onRemoved,
+  recent = EMPTY, favorites = EMPTY, onFavorite, onHome, width = 326, onResize,
+}, ref) {
+  const [advanced, setAdvanced] = useState(false);
+  const [project, setProject] = useState('');
+  const [model, setModel] = useState('');
+  const [range, setRange] = useState('');
+  const [scope, setScope] = useState<'all' | 'recent' | 'favorites'>('all');
+  const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+  const [batch, setBatch] = useState<string[]>([]);
+  const [showBatch, setShowBatch] = useState(false);
+  const labelFor = useMemo(() => sessionLabels(sessions), [sessions]);
+  const starred = useMemo(() => new Set(favorites), [favorites]);
+  const projects = useMemo(() => [...new Set(sessions.map(s => s.project))].sort(), [sessions]);
+  const models = useMemo(() => [...new Set(sessions.flatMap(s => s.models))].sort(), [sessions]);
+  const openGuide = useRef<() => void>(null);
   const [filter, setFilter] = useState('');
   const [providerFilter, setProviderFilter] = useState<Set<string>>(new Set());
   const [importOpen, setImportOpen] = useState(false);
   const [importing, setImporting] = useState(false);
   const importToggle = useRef<HTMLButtonElement>(null);
-  const pendingImport = useRef<string>();
+  const pending = useRef<string>();
+  const advancedCount = [project, model, range].filter(Boolean).length;
+  const hasFilters = providerFilter.size > 0 || !!filter || advancedCount > 0 || scope !== 'all' || showBatch;
+  useImperativeHandle(ref, () => ({
+    reveal: id => { pending.current = id; reset(); },
+    openLocal: () => { if (!importing) setImportOpen(true); },
+    openHarbor: () => openGuide.current?.(),
+  }), [importing]);
 
   const filtered = useMemo(() => {
-    const q = filter.toLowerCase();
-    return sessions.filter((s) => {
-      if (providerFilter.size > 0 && !providerFilter.has(s.provider)) return false;
-      if (!q) return true;
-      return (
-        s.title.toLowerCase().includes(q) ||
-        s.project.toLowerCase().includes(q) ||
-        s.fileName.toLowerCase().includes(q) ||
-        (s.gitBranch ?? '').toLowerCase().includes(q) ||
-        (s.harbor && [s.harbor.sessionId, s.harbor.trajectoryId, s.harbor.agent, ...s.models]
-          .some(value => value?.toLowerCase().includes(q)))
-      );
-    });
-  }, [sessions, filter, providerFilter]);
+    const now = Date.now();
+    const source = scope === 'recent' ? sessionsById(sessions, recent) : sessions;
+    const batchIds = showBatch ? new Set(batch) : null;
+    return source.filter(s =>
+      (!batchIds || batchIds.has(s.id)) &&
+      (scope !== 'favorites' || starred.has(s.id)) &&
+      (!providerFilter.size || providerFilter.has(s.provider)) &&
+      (!project || s.project === project) &&
+      (!model || s.models.includes(model)) &&
+      dateMatches(s.mtimeMs, range, now) && matchesSession(s, filter));
+  }, [sessions, recent, batch, showBatch, starred, filter, providerFilter, project, model, range, scope]);
 
   const counts = useMemo(() => {
     const c: Record<string, number> = {};
@@ -76,26 +104,15 @@ export const SessionLibrary = memo(function SessionLibrary({
     ];
   }, [counts]);
 
-  const { groups, starts } = useMemo(() => {
-    const groups: Array<{ label: string; start: number; count: number }> = [];
-    const starts = new Set<number>();
-    filtered.forEach((session, index) => {
-      const label = dateGroup(session.mtimeMs);
-      const last = groups.at(-1);
-      if (last?.label === label) last.count++;
-      else {
-        starts.add(index);
-        groups.push({ label, start: index, count: 1 });
-      }
-    });
-    return { groups, starts };
-  }, [filtered]);
+  const { rows, groups, starts } = useMemo(
+    () => libraryRows(filtered, collapsed, scope === 'recent'), [filtered, collapsed, scope]);
 
   const listRef = useRef<HTMLDivElement>(null);
   const list = useVirtualizer({
-    count: filtered.length,
+    count: rows.length,
     getScrollElement: () => listRef.current,
-    getItemKey: useCallback((i: number) => filtered[i].id, [filtered]),
+    scrollPaddingStart: HEADER_HEIGHT,
+    getItemKey: useCallback((i: number) => rows[i].session.id, [rows]),
     estimateSize: (i) => ROW_HEIGHT + (starts.has(i) ? HEADER_HEIGHT : 0),
     initialRect: { width: 300, height: 720 },
     overscan: 8,
@@ -105,22 +122,38 @@ export const SessionLibrary = memo(function SessionLibrary({
   const end = (visible.at(-1)?.index ?? -1) + 1;
   useLayoutEffect(() => {
     if (listRef.current) listRef.current.scrollTop = 0;
-  }, [filter, providerFilter]);
-
-  // The run may open before the refreshed library includes its row.
+  }, [filter, providerFilter, model, project, range, scope, showBatch]);
+  useLayoutEffect(() => { pending.current = selectedId ?? undefined; }, [selectedId]);
   useLayoutEffect(() => {
-    if (!selectedId || pendingImport.current !== selectedId) return;
-    const index = filtered.findIndex(s => s.id === selectedId);
-    if (index < 0) return;
+    if (!selectedId || pending.current !== selectedId) return;
+    const index = rows.findIndex(r => r.session.id === selectedId);
+    if (index < 0) {
+      if (filtered.some(s => s.id === selectedId) && collapsed.size) {
+        const group = libraryRows(filtered, new Set(), scope === 'recent').rows.find(r => r.session.id === selectedId)?.group;
+        if (group && collapsed.has(group)) setCollapsed(prev => { const next = new Set(prev); next.delete(group); return next; });
+      }
+      return;
+    }
     list.scrollToIndex(index, { align: 'auto' });
-    pendingImport.current = undefined;
-  }, [selectedId, filtered, list]);
+    pending.current = undefined;
+  }, [selectedId, filtered, rows, list, collapsed, scope]);
 
-  const finishImport = (id?: string, provider?: string) => {
-    pendingImport.current = id;
-    setImportOpen(false);
+  const reset = (provider?: string) => {
     setFilter('');
+    setScope('all');
     setProviderFilter(new Set(provider ? [provider] : []));
+    setModel('');
+    setRange('');
+    setProject('');
+    setAdvanced(false);
+    setShowBatch(false);
+    setCollapsed(new Set());
+  };
+  const finishImport = (id?: string, provider?: string, ids: string[] = []) => {
+    setImportOpen(false);
+    setBatch(ids.length > 1 ? ids : []);
+    reset(provider);
+    if (ids.length > 1) setShowBatch(true);
     onImported(id);
   };
 
@@ -148,12 +181,27 @@ export const SessionLibrary = memo(function SessionLibrary({
 
   return (
     <div className="library">
+      <div className="library-resize" role="separator" aria-orientation="vertical" aria-label="Session library width"
+        tabIndex={0} aria-valuemin={288} aria-valuemax={520} aria-valuenow={width}
+        title="Drag to resize · Double-click to reset"
+        onDoubleClick={() => onResize?.(326)}
+        onKeyDown={e => {
+          if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+            e.preventDefault();
+            onResize?.(width + (e.key === 'ArrowRight' ? 16 : -16));
+          }
+        }}
+        onPointerDown={e => e.currentTarget.setPointerCapture(e.pointerId)}
+        onPointerMove={e => { if (e.currentTarget.hasPointerCapture(e.pointerId)) onResize?.(e.clientX); }}
+      />
       <div className="library-header">
         <div className="library-title">
-          <span className="app-name">Trace Review</span>
-          <span className="session-count">{sessions.length} sessions</span>
+          <button className="app-name" onClick={onHome} title="Home" aria-label="Home"><IconHome />Trace Review</button>
+          <span className="session-count" title={hasFilters ? filtered.length + ' matches / ' + sessions.length + ' sessions' : sessions.length + ' sessions'} aria-live="polite">{hasFilters ? filtered.length + ' / ' : ''}{sessions.length}</span>
         </div>
         <div className="library-actions">
+          {selectedId && <button className="icon-btn" aria-label="Locate current session" title="Locate current session"
+            onClick={() => { pending.current = selectedId; reset(); }}><IconLocate /></button>}
           <button
             className="icon-btn"
             title="Rescan session directories"
@@ -181,7 +229,7 @@ export const SessionLibrary = memo(function SessionLibrary({
         <LocalImport
           busy={importing}
           onBusy={setImporting}
-          onComplete={finishImport}
+          onComplete={(id, ids) => finishImport(id, undefined, ids)}
           onCancel={() => {
             setImportOpen(false);
             importToggle.current?.focus();
@@ -191,12 +239,57 @@ export const SessionLibrary = memo(function SessionLibrary({
 
       <div className="library-search">
         <IconSearch size={14} className="field-icon" />
-        <input aria-label="Search sessions" placeholder="Title, project, file or branch…" value={filter} onChange={(e) => setFilter(e.target.value)} />
+        <input aria-label="Search sessions" placeholder="Title, model, project, ID…" value={filter}
+          onChange={(e) => setFilter(e.target.value)}
+          onKeyDown={e => {
+            if (e.nativeEvent.isComposing) return;
+            if (e.key === 'Escape') setFilter('');
+            if (e.key === 'Enter' && filtered[0]) onSelect(filtered[0].id);
+            if (e.key === 'ArrowDown') {
+              e.preventDefault();
+              listRef.current?.querySelector<HTMLButtonElement>('.session-item')?.focus();
+            }
+          }} />
+        {filter && <button className="icon-btn clear-query" aria-label="Clear session search" onClick={() => setFilter('')}><IconClose /></button>}
       </div>
+      <div className="library-scopes">
+        {(['all', 'recent', 'favorites'] as const).map(name => (
+          <button key={name} aria-pressed={scope === name && (name !== 'all' || !hasFilters)} title={name === 'all' ? 'Clear all filters' : undefined}
+            onClick={() => { if (name === 'all') reset(); else setScope(name); }}>
+            {name === 'all' ? 'All' : name === 'recent' ? 'Recent' : 'Favorites'}
+          </button>
+        ))}
+        <button aria-expanded={advanced} aria-label="Library filters" className={advancedCount ? 'applied' : ''}
+          onClick={() => setAdvanced(!advanced)}><IconFilters size={13} /> Filters{advancedCount ? ' · ' + advancedCount : ''}</button>
+      </div>
+      {advanced && (
+        <div className="library-advanced">
+          <select aria-label="Project" value={project} onChange={e => setProject(e.target.value)}>
+            <option value="">All projects</option>
+            {projects.map(p => <option key={p} value={p}>{p}</option>)}
+          </select>
+          <select aria-label="Model" value={model} onChange={e => setModel(e.target.value)}>
+            <option value="">All models</option>
+            {models.map(m => <option key={m} value={m}>{m}</option>)}
+          </select>
+          <select aria-label="Updated" value={range} onChange={e => setRange(e.target.value)}>
+            <option value="">Any date</option><option value="today">Today</option>
+            <option value="7">Last 7 days</option><option value="30">Last 30 days</option>
+          </select>
+          <button onClick={() => reset()}>Reset all</button>
+        </div>
+      )}
+      {batch.length > 0 && <div className="batch-info">
+        <button onClick={() => { reset(); setShowBatch(!showBatch); }}>
+          {showBatch ? 'Showing ' + batch.length + ' imported · Show all' : 'View last import (' + batch.length + ')'}
+        </button>
+        <button aria-label="Dismiss last import" onClick={() => { setBatch([]); setShowBatch(false); }}><IconClose size={12} /></button>
+      </div>}
 
       <div className={`provider-chips ${providerFilter.size > 0 ? 'filtering' : ''}`}>
         {chipProviders.map(providerChip)}
         <HarborImport
+          openRef={openGuide}
           busy={importing}
           onBusy={setImporting}
           onComplete={id => finishImport(id, 'harbor')}
@@ -206,7 +299,7 @@ export const SessionLibrary = memo(function SessionLibrary({
       </div>
 
       {!importing && providerFilter.size === 1 && providerFilter.has('harbor') && filtered.length > 0 && (
-        <HarborSelection key={filter} sessions={filtered} selectedId={selectedId} onRemoved={ids => {
+        <HarborSelection key={JSON.stringify([filter, project, model, range, scope, filtered.map(s => s.id)])} sessions={filtered} selectedId={selectedId} onRemoved={ids => {
           onRemoved(ids);
           if (ids.length === counts.harbor) setProviderFilter(new Set());
           setFilter('');
@@ -214,8 +307,11 @@ export const SessionLibrary = memo(function SessionLibrary({
         }} />
       )}
       <div className="library-list" ref={listRef}>
-        {groups.length === 0 && <div className="library-empty">No sessions match.
-          {filter && <p>Search covers titles, projects, filenames and branches. Open a session and press ⌘F to search its contents.</p>}
+        {groups.length === 0 && <div className="library-empty">
+          {refreshing ? 'Scanning…' : failed ? 'Scan failed. Rescan to retry.' : !sessions.length ? 'No sessions yet.' : scope === 'favorites' && !favorites.length
+            ? 'Star a session to save it here.' : 'No sessions match.'}
+          {hasFilters && <button onClick={() => reset()}>Clear filters</button>}
+          {filter && <p>Open a session and press ⌘F to search its events.</p>}
         </div>}
         {groups.map(({ label, start, count }) => {
           const from = Math.max(first, start);
@@ -227,8 +323,24 @@ export const SessionLibrary = memo(function SessionLibrary({
               <div className="group-label" style={{ height: HEADER_HEIGHT }}>{label}</div>
               {from < to && (
                 <div style={{ paddingTop: (from - start) * ROW_HEIGHT }}>
-                  {filtered.slice(from, to).map((s) => (
-                    <SessionItem key={s.id} s={s} active={s.id === selectedId} onSelect={onSelect} />
+                  {rows.slice(from, to).map(({ session: s, group, count }) => (
+                    <div className={`session-row${group ? ' grouped' : ''}`} key={s.id}>
+                      {group === s.id && <button className="group-toggle"
+                        aria-label={`Group of ${count} sessions`} aria-expanded={!collapsed.has(group)}
+                        title={`${count} sessions with this title`} onClick={() => {
+                          setCollapsed(prev => {
+                            const next = new Set(prev);
+                            if (!next.delete(group)) next.add(group);
+                            return next;
+                          });
+                        }}><IconChevron size={12} />{count}</button>}
+                      <SessionItem s={s} label={labelFor(s.id)} active={s.id === selectedId} onSelect={onSelect}
+                        grouped={!!group} first={group === s.id} />
+                      <button className={`star-btn${starred.has(s.id) ? ' starred' : ''}`}
+                        aria-label={starred.has(s.id) ? 'Remove favorite' : 'Add favorite'}
+                        title={starred.has(s.id) ? 'Remove favorite' : 'Add favorite'}
+                        aria-pressed={starred.has(s.id)} onClick={() => onFavorite?.(s.id)}><IconStar /></button>
+                    </div>
                   ))}
                 </div>
               )}
@@ -238,9 +350,12 @@ export const SessionLibrary = memo(function SessionLibrary({
       </div>
     </div>
   );
-});
+}));
 
-const SessionItem = memo(function SessionItem({ s, active, onSelect }: {
+const SessionItem = memo(function SessionItem({ s, label, active, onSelect, grouped, first }: {
+  label: string;
+  grouped: boolean;
+  first: boolean;
   s: SessionSummary;
   active: boolean;
   onSelect: (id: string) => void;
@@ -254,24 +369,25 @@ const SessionItem = memo(function SessionItem({ s, active, onSelect }: {
     >
       <div className="session-title-line">
         {s.live && <span className="live-dot" title="Modified recently — possibly still running" />}
-        <span className="session-title" title={s.title}>{s.title}</span>
+        <span className="session-title" title={[s.title, s.preview].filter(Boolean).join('\n')}>
+          {grouped && !first && s.preview ? s.preview : s.title}
+        </span>
         {s.harbor?.reward !== undefined && <span className="harbor-reward" title="Reward">R {s.harbor.reward}</span>}
       </div>
       <div className="session-meta">
         <span className="session-project" title={s.filePath}>
-          {s.project}
-          {s.gitBranch && <span className="session-branch">{` · ${s.gitBranch}`}</span>}
+          {first && s.preview ? s.preview : s.project + (s.gitBranch ? ' · ' + s.gitBranch : '')}
         </span>
+        <span className="session-id" title={s.id}>#{label}</span>
       </div>
       <div className="session-stats">
         <span className={`session-provider provider-${s.provider}`} title={PROVIDER_LABEL[s.provider] ?? s.provider}>
           {PROVIDER_ABBR[s.provider] ?? s.provider.slice(0, 2).toUpperCase()}
         </span>
-        {s.harbor ? <span>{s.harbor.steps} steps</span> : <span>{relativeTime(s.mtimeMs)}</span>}
-        {s.endedAt && s.startedAt && <span>{fmtDuration(Date.parse(s.endedAt) - Date.parse(s.startedAt))}</span>}
+        {s.harbor ? <span>{s.harbor.steps} steps</span> : <span title={fmtDateTime(new Date(s.mtimeMs).toISOString())}>{grouped
+          ? new Date(s.mtimeMs).toLocaleTimeString([], { hour12: false }) : relativeTime(s.mtimeMs)}</span>}
+        {s.endedAt && s.startedAt && <span title="Elapsed time, including idle gaps">{fmtDuration(Date.parse(s.endedAt) - Date.parse(s.startedAt))}</span>}
         <span>{fmtBytes(s.fileSizeBytes)}</span>
-        {s.usage && s.usage.totalTokens > 0 && <span>{fmtTokens(s.usage.totalTokens)} tok</span>}
-        {s.stats && s.stats.toolCalls > 0 && <span>{s.stats.toolCalls} tools</span>}
         {s.models.length > 0 && (
           <span className="session-model" title={s.models.join(', ')}>
             {s.models[0]}

@@ -79,7 +79,9 @@ export function RunHeader({
       <div className="run-stats">
         {/* Primary: how long, how many model calls, how much work, did anything fail. */}
         <div className="stat-group primary">
-          <Stat label="Duration" value={fmtDuration(run.durationMs)} />
+          <Stat label="Elapsed" value={fmtDuration(run.durationMs)} title="Full time span, including idle time" />
+          <Stat label="Active" value={run.activeMs ? '≈' + fmtDuration(run.activeMs) : '—'}
+            title={run.activeMs ? 'Estimate from request events up to 5 minutes apart and timed tools. Overlaps counted once.' : 'Not enough timed events to estimate active time'} />
           <Stat label="Requests" value={String(s.requests)} />
           <Stat label="Tools" value={String(s.toolCalls)} />
           {s.errors ? (
@@ -125,6 +127,7 @@ function isSafeHttpUrl(url: string): boolean {
 function runDateTimeEnd(run: TraceRun): string {
   if (!run.endedAt) return '—';
   const d = new Date(run.endedAt);
+  if (!run.startedAt || new Date(run.startedAt).toDateString() !== d.toDateString()) return fmtDateTime(run.endedAt);
   return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
 }
 

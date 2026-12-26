@@ -152,8 +152,37 @@
   font-size: var(--fs-xs);
   font-variant-numeric: tabular-nums;
 }
-.search-results-more {
-  color: var(--faint);
+.search-pages {
+  display: inline-flex;
+  gap: 8px;
+  float: right;
+}
+.search-pages button:not(:disabled), .search-nav-count:hover { color: var(--accent-text); }
+.search-pages button:disabled, .search-nav-btn:disabled { opacity: .45; }
+.read-error {
+  color: var(--error);
+  font-family: var(--sans);
+  font-size: var(--fs-sm);
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding: 8px 0;
+}
+.read-error button { color: var(--accent-text); white-space: nowrap; }
+.read-error button:hover { text-decoration: underline; }
+.search-box .read-error {
+  position: absolute;
+  z-index: 50;
+  top: calc(100% + 6px);
+  right: 0;
+  width: max-content;
+  max-width: min(470px, calc(100cqw - 24px));
+  padding: 10px 14px;
+  background: var(--raised);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-sm);
+  box-shadow: var(--popover-shadow);
 }
 .search-hidden-btn {
   padding: 0 4px;

@@ -331,6 +331,21 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     if (res.destroyed) return;
     if (!entry) return sendError(res, 404, `Run not found: ${runId} — try refreshing the library`);
     const handle = entry.handle;
+    // A sequence number is meaningful only within its source generation.
+    // Keep SSE revision negotiation separate: appends advance that cursor
+    // without invalidating existing rows.
+    const expected = req.headers['x-trace-generation'];
+    const conflict = () => sendError(res, 409, 'Trace changed on disk. Reload this session to see the latest version.');
+    if (expected && expected !== handle.generation) return conflict();
+    const stillCurrent = async () => {
+      if (!expected || handle.virtualRaw) return !expected || expected === handle.generation;
+      const stamp = await sourceStamp(handle.filePath, handle.adapter.id);
+      if (!stamp) return false;
+      if (!sameSource(stamp, handle.diskStamp) && entry.watcher.subscriberCount) {
+        await entry.watcher.syncNow(stamp);
+      }
+      return expected === handle.generation && sameSource(stamp, handle.diskStamp);
+    };
 
     if (!sub) {
       return sendJson(res, 200, {
@@ -352,15 +367,20 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
       const event = eventBySeq(handle, arg);
       if (!event) return sendError(res, 404, 'Event not found');
       const raw = await readEventRaw(handle, event);
+      if (!await stillCurrent()) return conflict();
       return sendJson(res, 200, { event: stripForTransport(event), raw });
     }
     if (sub === 'search') {
       const q = String(url.query.q ?? '');
       const limit = Math.max(1, Math.min(500, Math.floor(Number(url.query.limit)) || 200));
       const after = Number(url.query.after);
-      const through = handle.parsed.events.at(-1)?.seq ?? -1;
-      const result = await searchRun(handle, q, limit, Number.isSafeInteger(after) ? after : -1);
-      return sendJson(res, 200, { query: q, through, ...result });
+      // Don't return results for live events still in transit to the reader.
+      const until = Number(url.query.until);
+      const end = handle.parsed.events.at(-1)?.seq ?? -1;
+      const through = Number.isSafeInteger(until) ? Math.min(end, until) : end;
+      const result = await searchRun(handle, q, limit, Number.isSafeInteger(after) ? after : -1, through);
+      if (!await stillCurrent()) return conflict();
+      return sendJson(res, 200, { query: q, through: result.truncated ? result.matches.at(-1)!.seq : through, ...result });
     }
     if (sub === 'stream') {
       if (handle.adapter.id === 'harbor') return sendError(res, 400, 'Offline rollouts have no live stream.');

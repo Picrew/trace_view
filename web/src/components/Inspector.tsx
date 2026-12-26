@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useContext, useEffect, useState } from 'react';
 import type { TraceEvent, TraceRun } from '../types.js';
-import { api } from '../api.js';
+import { ReadError, TraceSource } from './TraceSource.js';
+import { api, readFailure } from '../api.js';
 import { fmtDuration } from '../format.js';
 import { JsonView, CopyButton } from './JsonView.js';
 import { shortPath } from './Trajectory.js';
@@ -15,22 +16,23 @@ export function Inspector({
   event: TraceEvent | null;
   onClose: () => void;
 }): JSX.Element {
-  const [detail, setDetail] = useState<{ selected: TraceEvent; event: TraceEvent; raw: unknown } | null>(null);
+  const { generation } = useContext(TraceSource);
+  const [detail, setDetail] = useState<{ selected: TraceEvent; event: TraceEvent; raw: unknown; error?: string } | null>(null);
 
   useEffect(() => {
     setDetail(null);
     if (!selected) return;
     const request = new AbortController();
-    api.raw(run.id, selected.id, request.signal).then(
+    api.raw(run.id, selected.id, generation, request.signal).then(
       (response) => {
         if (!request.signal.aborted) setDetail({ selected, ...response });
       },
-      () => {
-        if (!request.signal.aborted) setDetail({ selected, event: selected, raw: null });
+      (e) => {
+        if (!request.signal.aborted) setDetail({ selected, event: selected, raw: null, error: readFailure(e) });
       },
     );
     return () => request.abort();
-  }, [run.id, selected]);
+  }, [run.id, selected, generation]);
 
   const current = detail?.selected === selected ? detail : null;
   const event = current?.event ?? selected;
@@ -133,7 +135,8 @@ export function Inspector({
             {raw !== null && <CopyButton text={() => JSON.stringify(raw, null, 2)} label="Copy JSON" />}
           </div>
           {rawLoading && <div className="inspector-loading">loading raw line…</div>}
-          {!rawLoading && raw === null && <div className="inspector-note">Raw not available (derived or broken line).</div>}
+          {current?.error && <ReadError message={current.error} />}
+          {!current?.error && !rawLoading && raw === null && <div className="inspector-note">Raw not available (derived or broken line).</div>}
           {raw !== null && (
             <div className="raw-json">
               <JsonView data={raw} />

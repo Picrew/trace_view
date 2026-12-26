@@ -1,10 +1,11 @@
-import { useLayoutEffect, useRef, useState, type DragEvent, type ReactNode } from 'react';
+import { useImperativeHandle, type Ref, useLayoutEffect, useRef, useState, type DragEvent, type ReactNode } from 'react';
 import { HarborGuide } from './HarborGuide.js';
 import { IconClose } from './Icons.js';
 import { api } from '../api.js';
 import type { HarborImportResult, SessionSummary } from '../types.js';
 
-export function HarborImport({ children, busy, onComplete, onBusy }: {
+export function HarborImport({ children, busy, onComplete, onBusy, openRef }: {
+  openRef?: Ref<() => void>;
   children: ReactNode;
   busy: boolean;
   onComplete: (id: string) => void;
@@ -17,6 +18,7 @@ export function HarborImport({ children, busy, onComplete, onBusy }: {
   const [progress, setProgress] = useState('');
   const [reports, setReports] = useState<HarborImportResult[]>([]);
 
+  useImperativeHandle(openRef, () => () => { if (!busy) setGuideOpen(true); });
   useLayoutEffect(() => {
     if (guideOpen) guide.current?.showModal();
   }, [guideOpen]);

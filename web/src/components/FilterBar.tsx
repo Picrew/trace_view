@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { SearchMatch } from '../api.js';
 import { fmtTime } from '../format.js';
 import { Highlight } from '../highlight.js';
+import { ReadError } from './TraceSource.js';
 import { IconSearch } from './Icons.js';
 
 const PRIMARY = new Set(['user', 'assistant', 'tools', 'errors']);
@@ -30,12 +31,13 @@ export function FilterBar({
   restoreLabel,
   search,
   onSearch,
+  onSearchAll,
   matches,
   matchIndex,
   onStepMatch,
   onSelectMatch,
   searching,
-  searchTruncated = false,
+  searchError, retrySearch,
   hiddenMatchCount = 0,
   total,
   shown,
@@ -46,13 +48,15 @@ export function FilterBar({
   onToggle: (id: string) => void;
   search: string;
   onSearch: (q: string) => void;
+  onSearchAll: () => void;
   matches: SearchMatch[];
   matchIndex: number;
   onStepMatch: (delta: number) => void;
   /** Jump to an exact match (popover click) — sets the active index too. */
   onSelectMatch: (index: number) => void;
   searching: boolean;
-  searchTruncated?: boolean;
+  searchError?: string;
+  retrySearch: () => void;
   hiddenMatchCount?: number;
   total: number;
   shown: number;
@@ -60,6 +64,10 @@ export function FilterBar({
   const [more, setMore] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  const [popoverOpen, setPopoverOpen] = useState(false);
+  const [page, setPage] = useState(0);
+  const start = Math.min(page, Math.max(0, Math.floor((matches.length - 1) / 50))) * 50;
+  useEffect(() => { setPage(Math.max(0, Math.floor(matchIndex / 50))); }, [matchIndex, search]);
   const activeId = matchIndex >= 0 && matchIndex < matches.length ? matches[matchIndex].eventId : null;
 
   // ⌘F / Ctrl+F focuses the search box (unless something editable is focused).
@@ -80,11 +88,13 @@ export function FilterBar({
   // Keep the active match visible inside the popover list.
   useEffect(() => {
     const el = listRef.current?.querySelector('.search-result.active');
+    if (!el && listRef.current) listRef.current.scrollTop = 0;
     // jsdom (tests) does not implement scrollIntoView.
     if (el instanceof HTMLElement && typeof el.scrollIntoView === 'function') el.scrollIntoView({ block: 'nearest' });
-  }, [activeId]);
+  }, [activeId, start, popoverOpen]);
 
   const onInputKey = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.nativeEvent.isComposing) return;
     if (e.key === 'Escape') {
       if (search) onSearch('');
       else inputRef.current?.blur();
@@ -108,7 +118,6 @@ export function FilterBar({
   // dismisses it. Blur fires before click on the result row — delay long
   // enough for the pointer to land, cancel if focus comes back.
   const blurTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const [popoverOpen, setPopoverOpen] = useState(false);
   const openPopover = () => {
     if (blurTimer.current) clearTimeout(blurTimer.current);
     setPopoverOpen(true);
@@ -186,45 +195,49 @@ export function FilterBar({
             onBlur={scheduleClose}
           />
           {searching && <span className="search-spinner" />}
-          {search && !searching && matches.length > 0 && (
+          {search.trim() && !searching && !searchError && (
             <span className="search-nav" aria-label={`Match ${matchIndex + 1} of ${matches.length}`}>
               {hiddenMatchCount > 0 && (
-                <button
-                  className="search-hidden-btn"
-                  title={`${hiddenMatchCount} match${hiddenMatchCount === 1 ? '' : 'es'} hidden by active filter — click to show all`}
-                  onClick={() => onToggle('__all')}
-                >
-                  {hiddenMatchCount} hidden
-                </button>
+                <button className="search-hidden-btn" title={`${hiddenMatchCount} more outside current filters`}
+                  onClick={onSearchAll}>All +{hiddenMatchCount}</button>
               )}
-              <button className="search-nav-btn" title="Previous match (Shift+Enter)" aria-label="Previous match" onClick={() => stepAndCollapse(-1)}>
+              <button className="search-nav-btn" title="Previous match (Shift+Enter)" aria-label="Previous match" disabled={!matches.length} onClick={() => stepAndCollapse(-1)}>
                 ‹
               </button>
-              <span className="search-nav-count">
-                {matchIndex + 1}/{matches.length}{searchTruncated ? '+' : ''}
-              </span>
-              <button className="search-nav-btn" title="Next match (Enter)" aria-label="Next match" onClick={() => stepAndCollapse(1)}>
+              <button className="search-nav-count" aria-label="Search results" title="Show matches" aria-expanded={popoverOpen}
+                onMouseDown={e => e.preventDefault()}
+                onClick={() => { if (popoverOpen) closePopover(); else { inputRef.current?.focus(); openPopover(); } }}>
+                {matchIndex + 1}/{matches.length}
+              </button>
+              <button className="search-nav-btn" title="Next match (Enter)" aria-label="Next match" disabled={!matches.length} onClick={() => stepAndCollapse(1)}>
                 ›
               </button>
             </span>
           )}
-          {search && popoverOpen && (
-            <div className="search-results" onMouseDown={openPopover}>
+          {searchError && <ReadError message={searchError} retry={retrySearch} />}
+          {search.trim() && !searchError && !searching && popoverOpen && (
+            <div className="search-results" onMouseDown={e => e.preventDefault()}>
               <div className="search-results-header">
-                {matches.length}{searchTruncated ? '+' : ''} match{matches.length === 1 && !searchTruncated ? '' : 'es'}
-                {matches.length > 50 && <span className="search-results-more"> · showing first 50</span>}
+                {matches.length} match{matches.length === 1 ? '' : 'es'}
+                {matches.length > 50 && (
+                  <span className="search-pages">
+                    <button disabled={!start} onClick={() => setPage(start / 50 - 1)}>Previous</button>
+                    {start + 1}–{Math.min(start + 50, matches.length)}
+                    <button disabled={start + 50 >= matches.length} onClick={() => setPage(start / 50 + 1)}>Next</button>
+                  </span>
+                )}
                 {hiddenMatchCount > 0 && (
-                  <button className="search-results-show" onClick={() => onToggle('__all')}>
-                    · {hiddenMatchCount} hidden by filter (Show all)
+                  <button className="search-results-show" onClick={onSearchAll}>
+                    · {hiddenMatchCount} outside filters (Search all)
                   </button>
                 )}
               </div>
               <div className="search-results-list" ref={listRef}>
-                {matches.slice(0, 50).map((m, i) => (
+                {matches.slice(start, start + 50).map((m, i) => (
                   <button
                     key={m.eventId}
-                    className={`search-result ${matchIndex === i ? 'active' : ''}`}
-                    onClick={() => { closePopover(); onSelectMatch(i); }}
+                    className={`search-result ${matchIndex === start + i ? 'active' : ''}`}
+                    onClick={() => { closePopover(); onSelectMatch(start + i); }}
                   >
                     <span className={`kind-dot kind-${m.kind}`} />
                     <span className="search-result-meta">

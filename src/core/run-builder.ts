@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { Buffer } from 'node:buffer';
 import { sourceStamp, type SourceStamp } from './source-stamp.js';
@@ -32,6 +32,8 @@ import { emptyStats, oneLine, parseTimestampMs, runIdFor } from './util.js';
 
 /** Full parse result plus state kept alive for live tailing. */
 export interface ParseHandle {
+  /** Stable across verified appends and cache eviction of unchanged files. */
+  generation: string;
   /** Identity of this snapshot, including metadata-only updates. */
   revision: string;
   parsed: ParsedRun;
@@ -164,6 +166,7 @@ export async function parseTraceFile(
   });
 
   return {
+    generation: createHash('sha256').update(JSON.stringify([parsed.run.id, st.identity, st.size, st.mtimeMs])).digest('hex'),
     revision: randomUUID(),
     parsed,
     adapter,
@@ -176,6 +179,39 @@ export async function parseTraceFile(
     parsedAtMs: Date.now(),
     virtualRaw,
   };
+}
+
+/** Count each millisecond once, including when tools overlap a model request.
+ * Only paired tools can establish continuous work across a long silent gap.
+ * A user prompt starts a new interval, never ends the preceding wait.
+ */
+export function estimateActivity(events: TraceEvent[], spans: TimelineSpan[]): number | undefined {
+  const intervals: [number, number][] = [];
+  for (const span of spans) {
+    if (span.spanKind === 'tool' && span.endMs > span.startMs) intervals.push([span.startMs, span.endMs]);
+  }
+  let previous: number | undefined;
+  let request: number | undefined;
+  for (const e of events) {
+    if (e.kind === 'turn_boundary' || e.kind === 'user_message') {
+      request = e.requestIndex;
+      previous = e.timestampMs;
+      continue;
+    }
+    if (e.timestampMs === undefined || request === undefined || e.requestIndex !== request) continue;
+    if (previous !== undefined && e.timestampMs > previous && e.timestampMs - previous <= 300_000) {
+      intervals.push([previous, e.timestampMs]);
+    }
+    previous = e.timestampMs;
+  }
+  intervals.sort((a, b) => a[0] - b[0]);
+  let total = 0;
+  let through = -Infinity;
+  for (const [start, end] of intervals) {
+    total += Math.max(0, end - Math.max(start, through));
+    through = Math.max(through, end);
+  }
+  return total || undefined;
 }
 
 /** Recompute run metadata / stats / spans / file changes from the event list. */
@@ -381,6 +417,7 @@ export function buildDerived(input: {
     startedAt: meta.startedAt,
     endedAt: meta.endedAt,
     durationMs: meta.harbor?.durationMs ?? durationMs,
+    activeMs: estimateActivity(events, spans),
     models: [...meta.models],
     usage: meta.usage,
     stats,
@@ -444,6 +481,7 @@ export async function summarizeTraceFile(
   // fallback only applies until a real title line shows up.
   let title: string | undefined;
   let titleIsDefinitive = false; // user-set custom-title: later titles never override
+  let preview: string | undefined;
   let sawTitleLine = false; // custom-title / ai-title seen (vs. user-message fallback)
   let cwd: string | undefined;
   let gitBranch: string | undefined;
@@ -484,6 +522,14 @@ export async function summarizeTraceFile(
       if (typeof o.cwd === 'string') cwd = o.cwd;
     }
     const t = headTitleOf(o);
+    if (!preview && t && !t.isTitleLine) preview = t.text;
+    if (!preview && o.payload?.role === 'user' && Array.isArray(o.payload.content)) {
+      // Codex attachment preambles can be much longer than the actual task.
+      for (const part of o.payload.content) {
+        const request = typeof part?.text === 'string' ? part.text.split('## My request:')[1] : undefined;
+        if (request?.trim()) { preview = oneLine(request, 120); break; }
+      }
+    }
     if (t) {
       if (t.definitive) {
         title = t.text;
@@ -543,6 +589,7 @@ export async function summarizeTraceFile(
     id: runIdFor(adapter.id, filePath, sessionId),
     provider: adapter.id,
     title: title ?? path.basename(filePath),
+    preview: preview !== title ? preview : undefined,
     project: cwd
       ? (cwd.split('/').filter(Boolean).pop() ?? cwd)
       : projectFromPath(filePath),
@@ -594,6 +641,7 @@ async function summarizeOpencodeSession(filePath: string, st: SourceStamp | null
     id: runIdFor('opencode', filePath, meta.sessionId),
     provider: 'opencode',
     title: meta.title ?? title ?? path.basename(filePath),
+    preview: meta.title && title !== meta.title ? title : undefined,
     project: meta.project ?? projectFromPath(filePath),
     startedAt: meta.startedAt,
     endedAt: meta.endedAt,
@@ -642,6 +690,7 @@ async function summarizeAgyConversation(filePath: string, st: SourceStamp | null
     id: runIdFor('agy', filePath, meta.sessionId),
     provider: 'agy',
     title: meta.title ?? title ?? path.basename(filePath),
+    preview: meta.title && title !== meta.title ? title : undefined,
     project: meta.project ?? projectFromPath(filePath),
     startedAt: meta.startedAt,
     endedAt: meta.endedAt,

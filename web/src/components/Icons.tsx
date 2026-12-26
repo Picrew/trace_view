@@ -158,3 +158,25 @@ export const IconTraceMark = (p: IconProps) => (
     <rect x="11" y="25" width="10" height="3" rx="1.5" fill="currentColor" fillOpacity="0.3" />
   </svg>
 );
+
+export const IconStar = (p: IconProps) => (
+  <Svg {...p}><path d="m8 1.5 2 4.1 4.5.65-3.25 3.19.77 4.5L8 11.8 3.98 14l.77-4.56L1.5 6.25 6 5.6z" /></Svg>
+);
+
+export const IconHome = (p: IconProps) => (
+  <Svg {...p}><path d="m1.5 7 6.5-5.5L14.5 7M3 6v8h3V9.5h4V14h3V6" /></Svg>
+);
+
+export const IconLocate = (p: IconProps) => (
+  <Svg {...p}><circle cx="8" cy="8" r="4.8" /><circle cx="8" cy="8" r="1" />
+    <path d="M8 1v2M8 13v2M1 8h2M13 8h2" /></Svg>
+);
+
+export const IconFilters = (p: IconProps) => (
+  <Svg {...p}><path d="M1.5 4.5H6m3 0h5.5M1.5 11.5H9m3 0h2.5" />
+    <circle cx="7.5" cy="4.5" r="1.5" /><circle cx="10.5" cy="11.5" r="1.5" /></Svg>
+);
+
+export const IconList = (p: IconProps) => (
+  <Svg {...p}><path d="M2 3h.5m3 0H14M2 8h.5m3 0H14M2 13h.5m3 0H14" /></Svg>
+);

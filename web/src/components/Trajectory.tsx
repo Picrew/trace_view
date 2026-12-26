@@ -3,7 +3,8 @@ import { useVirtualizer } from '@tanstack/react-virtual';
 import type { FileChangeEvent, StructuredPatch, ToolCallEvent, ToolResultEvent, TraceEvent } from '../types.js';
 import type { Row, ToolPair } from '../rows.js';
 import type { Jump, Reading } from '../navigation.js';
-import { api, type SearchMatch } from '../api.js';
+import { ReadError, TraceSource } from './TraceSource.js';
+import { api, readFailure, type SearchMatch } from '../api.js';
 import { buildRows, expandRows, rowIndexByEvent } from '../rows.js';
 import { fmtDuration, fmtTime, fmtTokens } from '../format.js';
 import { Highlight, splitHighlight } from '../highlight.js';
@@ -664,26 +665,27 @@ type ToolEvent = ToolCallEvent | ToolResultEvent;
 // row and invalidate by object identity even when a reset reuses event IDs.
 function ToolPayload({ source, query }: { source: ToolEvent; query: string }): JSX.Element | null {
   const runId = useContext(RunId);
-  const [detail, setDetail] = useState<{ source: ToolEvent; event: ToolEvent | null } | null>(null);
+  const { generation } = useContext(TraceSource);
+  const [detail, setDetail] = useState<{ source: ToolEvent; event: ToolEvent | null; error?: string } | null>(null);
   useEffect(() => {
     if (!source.detailsDeferred) return;
     const request = new AbortController();
-    api.event(runId, source.id, request.signal).then(
+    api.event(runId, source.id, generation, request.signal).then(
       (event) => {
         if (request.signal.aborted) return;
         const matches = event.kind === source.kind && event.callId === source.callId;
         setDetail({ source, event: matches ? event : null });
       },
-      () => {
-        if (!request.signal.aborted) setDetail({ source, event: null });
+      (e) => {
+        if (!request.signal.aborted) setDetail({ source, event: null, error: readFailure(e) });
       },
     );
     return () => request.abort();
-  }, [runId, source]);
+  }, [runId, generation, source]);
 
   if (source.detailsDeferred && detail?.source !== source) return <div className="tool-section">Loading…</div>;
   const event = source.detailsDeferred ? detail?.event : source;
-  if (!event) return <div className="tool-section">Details unavailable. Reopen this row to retry.</div>;
+  if (!event) return <ReadError message={detail?.error ?? 'Details unavailable. Reopen this row to retry.'} />;
   if (event.kind === 'tool_call') {
     return event.input === undefined ? null : (
       <div className="tool-section">

@@ -14,11 +14,15 @@
 }
 .library-title {
   display: flex;
-  align-items: baseline;
+  align-items: center;
+  white-space: nowrap;
   gap: 8px;
   min-width: 0;
 }
 .app-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
   font-size: 13.5px;
   font-weight: 650;
   letter-spacing: -0.012em;
@@ -88,7 +92,7 @@
 .library-search input {
   width: 100%;
   height: 28px;
-  padding-left: 29px;
+  padding: 0 29px;
   font-size: 12.5px;
   background: var(--field);
   border-color: var(--field-border);
@@ -206,7 +210,7 @@
   width: 100%;
   text-align: left;
   padding: 8px;
-  margin: 0 0 1px;
+  margin: 0;
   border-radius: var(--r-sm);
   transition: background-color 80ms ease;
 }
@@ -231,6 +235,7 @@
 
 /* Line 1 — title: the scan anchor, brightest text in the row. */
 .session-title-line {
+  padding-right: 21px;
   display: flex;
   align-items: center;
   gap: 7px;
@@ -399,4 +404,110 @@
   display: flex;
   width: 100%;
   justify-content: space-between;
+}
+
+.library { position: relative; min-height: 0; }
+.library-resize {
+  position: absolute;
+  z-index: 4;
+  top: 0;
+  bottom: 0;
+  right: -4px;
+  width: 7px;
+  cursor: col-resize;
+  touch-action: none;
+}
+.library-resize:is(:hover, :active, :focus-visible)::before {
+  content: '';
+  display: block;
+  width: 2px;
+  margin: auto;
+  background: var(--accent);
+  height: 100%;
+}
+.app-name .icon { color: var(--muted); }
+.app-name:hover, .app-name:hover .icon { color: var(--accent-text); }
+.library-title .session-count { overflow: hidden; text-overflow: ellipsis; }
+.library-search .clear-query { position: absolute; right: 14px; top: 1px; }
+.library-scopes, .batch-info {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin: 0 12px 10px;
+  font-size: var(--fs-xs);
+  color: var(--muted);
+}
+.library-scopes button, .batch-info button, .library-advanced button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  border-radius: var(--r-xs);
+  padding: 3px 7px;
+  white-space: nowrap;
+}
+.library-scopes button:last-child, .batch-info button:last-child { margin-left: auto; }
+.library-scopes button:hover, .batch-info button:hover, .library-advanced button:hover {
+  color: var(--text);
+  background: var(--hover-strong);
+}
+.library-scopes button:is([aria-pressed=true], [aria-expanded=true], .applied) {
+  color: var(--accent-text);
+  background: var(--accent-tint);
+}
+.library-advanced {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  margin: 0 12px 10px;
+  font-size: var(--fs-xs);
+}
+.library-advanced select {
+  border-radius: var(--r-xs);
+  border: 1px solid var(--border-strong);
+  background: var(--raised);
+  font: inherit;
+  color: var(--text-2);
+  min-width: 0;
+  padding: 4px;
+}
+.library-advanced button, .batch-info button, .library-empty button { color: var(--accent-text); }
+.library-empty button { display: block; margin: 8px auto; }
+.library-empty p { margin: 12px 0; }
+.session-row { position: relative; height: 74px; }
+.session-id {
+  margin-left: auto;
+  padding-left: 6px;
+  color: var(--subtle);
+  font: 10px/16px var(--mono);
+}
+.star-btn, .group-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  position: absolute;
+  top: 6px;
+  height: 22px;
+  color: var(--faint);
+  border-radius: var(--r-xs);
+}
+.star-btn { width: 22px; right: 5px; opacity: 0; }
+.star-btn.starred, .star-btn:focus-visible, .session-row:hover .star-btn, .session-row:focus-within .star-btn { opacity: 1; }
+.star-btn.starred, .star-btn:hover { color: var(--tool); }
+.star-btn.starred svg { fill: currentColor; }
+.star-btn:hover, .group-toggle:hover { background: var(--hover-strong); }
+.group-toggle { left: 6px; z-index: 1; top: 7px; height: 20px; min-width: 32px; padding-right: 4px;
+  color: var(--accent-text); background: var(--accent-tint); font-size: var(--fs-xs); }
+.group-toggle[aria-expanded=true] .icon { transform: rotate(90deg); }
+.group-toggle + .session-item .session-title-line { padding-left: 42px; }
+.grouped .session-item:first-child { padding-left: 23px; }
+.grouped .session-item:first-child::after {
+  content: '';
+  position: absolute;
+  inset: 2px auto 2px 11px;
+  border-left: 1px solid var(--border-strong);
+}
+.library-list .group-label { z-index: 2; }
+@media (max-height: 660px) {
+  .library .import-box { max-height: 24vh; }
 }

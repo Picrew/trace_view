@@ -2,7 +2,7 @@
 
 .app {
   display: grid;
-  grid-template-columns: 300px minmax(0, 1fr) auto;
+  grid-template-columns: clamp(288px, var(--library-width, 326px), 100vw - 530px) minmax(0, 1fr) auto;
   /* minmax(0, …) is essential: a bare `1fr` track has an automatic minimum
      that grows to content height (56k px of virtualized rows), which disables
      scrolling for the whole middle column. */
@@ -119,6 +119,11 @@
 .library-shade {
   display: none;
 }
+@media (min-width: 1200px) {
+  .app:has(.right-panel) {
+    grid-template-columns: clamp(288px, var(--library-width, 326px), 100vw - 912px) minmax(0, 1fr) auto;
+  }
+}
 @media (max-width: 1199px) {
   .app:has(.right-panel) {
     grid-template-columns: 0 minmax(0, 1fr) auto;
@@ -135,7 +140,7 @@
     display: flex;
     position: fixed;
     inset: 0 auto 26px 0;
-    width: 300px;
+    width: min(var(--library-width, 326px), 90vw);
     z-index: 61;
   }
   .app:has(.right-panel) .library-shade {

@@ -4,6 +4,18 @@ All notable changes to Trace Review. 每个版本的完整发布说明见 [`docs
 
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。`0.x` 阶段的接口与存储格式可能变动。
 
+## [0.1.1] — 2026-12-26
+
+### Fixed
+- 搜索、工具详情和原始 JSON 跟随同一版正文。源文件被替换时提示重载，暂时不可用时保留查询并允许重试。刷新会话库也会同步当前轨迹。
+- 检索覆盖第 200 条之后的命中，支持翻页和反向查找。默认保留 Errors 等筛选范围，用户可临时扩大到全部事件。
+
+### Added
+- 首页新增继续复盘、最近打开、收藏和近期活跃。会话库支持短 ID、模型、项目和日期筛选，可折叠连续重名记录、定位当前会话、调整宽度。
+- 可检索用户消息目录，跳到首问、首错或末轮回答。时间线可折叠，总跨度与估算活跃时间分别展示。
+
+[完整发布说明](docs/releases/v0.1.1.md)
+
 ## [0.1.0] — 2026-12-16
 
 ### Release
@@ -282,6 +294,7 @@ All notable changes to Trace Review. 每个版本的完整发布说明见 [`docs
 
 [详情 →](docs/releases/v0.0.1.md)
 
+[0.1.1]: https://github.com/Picrew/trace_view/releases/tag/v0.1.1
 [0.0.12]: https://github.com/Picrew/trace_view/releases/tag/v0.0.12
 [0.0.11]: https://github.com/Picrew/trace_view/releases/tag/v0.0.11
 [0.0.10]: https://github.com/Picrew/trace_view/releases/tag/v0.0.10
