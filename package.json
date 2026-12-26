@@ -18,6 +18,7 @@
     "start": "node dist/cli.js",
     "test": "vitest run",
     "test:navigation": "npm run build && node scripts/navigation-check.mjs",
+    "test:workflow": "npm run build && node scripts/workflow-check.mjs",
     "test:harbor": "npm run build && node scripts/harbor-check.mjs",
     "package:mac": "bash scripts/package-macos.sh",
     "test:watch": "vitest",
