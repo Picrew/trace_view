@@ -1,7 +1,7 @@
 import { forwardRef, memo, useCallback, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import type { SessionSummary } from '../types.js';
-import { dateMatches, libraryRows, matchesSession, sessionsById, shortId } from '../library.js';
+import { dateMatches, libraryRows, matchesSession, sessionsById, sessionLabels } from '../library.js';
 import { PROVIDER_LABEL, fmtBytes, fmtDuration, fmtDateTime, relativeTime } from '../format.js';
 import { HarborImport, HarborSelection } from './HarborImport.js';
 import { LocalImport } from './LocalImport.js';
@@ -34,6 +34,7 @@ interface Props {
   onSelect: (id: string) => void;
   onRefresh: () => void;
   refreshing: boolean;
+  failed?: boolean;
   onImported: (id?: string) => void;
   onRemoved: (ids: string[]) => void;
   recent?: string[];
@@ -45,7 +46,7 @@ interface Props {
 }
 
 export const SessionLibrary = memo(forwardRef<LibraryActions, Props>(function SessionLibrary({
-  sessions, selectedId, onSelect, onRefresh, refreshing, onImported, onRemoved,
+  sessions, selectedId, onSelect, onRefresh, refreshing, failed, onImported, onRemoved,
   recent = EMPTY, favorites = EMPTY, onFavorite, onHome, width = 326, onResize,
 }, ref) {
   const [advanced, setAdvanced] = useState(false);
@@ -56,6 +57,7 @@ export const SessionLibrary = memo(forwardRef<LibraryActions, Props>(function Se
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [batch, setBatch] = useState<string[]>([]);
   const [showBatch, setShowBatch] = useState(false);
+  const labelFor = useMemo(() => sessionLabels(sessions), [sessions]);
   const starred = useMemo(() => new Set(favorites), [favorites]);
   const projects = useMemo(() => [...new Set(sessions.map(s => s.project))].sort(), [sessions]);
   const models = useMemo(() => [...new Set(sessions.flatMap(s => s.models))].sort(), [sessions]);
@@ -109,6 +111,7 @@ export const SessionLibrary = memo(forwardRef<LibraryActions, Props>(function Se
   const list = useVirtualizer({
     count: rows.length,
     getScrollElement: () => listRef.current,
+    scrollPaddingStart: HEADER_HEIGHT,
     getItemKey: useCallback((i: number) => rows[i].session.id, [rows]),
     estimateSize: (i) => ROW_HEIGHT + (starts.has(i) ? HEADER_HEIGHT : 0),
     initialRect: { width: 300, height: 720 },
@@ -125,12 +128,15 @@ export const SessionLibrary = memo(forwardRef<LibraryActions, Props>(function Se
     if (!selectedId || pending.current !== selectedId) return;
     const index = rows.findIndex(r => r.session.id === selectedId);
     if (index < 0) {
-      if (filtered.some(s => s.id === selectedId)) setCollapsed(new Set());
+      if (filtered.some(s => s.id === selectedId) && collapsed.size) {
+        const group = libraryRows(filtered, new Set(), scope === 'recent').rows.find(r => r.session.id === selectedId)?.group;
+        if (group && collapsed.has(group)) setCollapsed(prev => { const next = new Set(prev); next.delete(group); return next; });
+      }
       return;
     }
     list.scrollToIndex(index, { align: 'auto' });
     pending.current = undefined;
-  }, [selectedId, filtered, rows, list]);
+  }, [selectedId, filtered, rows, list, collapsed, scope]);
 
   const reset = (provider?: string) => {
     setFilter('');
@@ -191,7 +197,7 @@ export const SessionLibrary = memo(forwardRef<LibraryActions, Props>(function Se
       <div className="library-header">
         <div className="library-title">
           <button className="app-name" onClick={onHome} title="Home" aria-label="Home"><IconHome />Trace Review</button>
-          <span className="session-count" title="Matching / total sessions" aria-live="polite">{hasFilters ? filtered.length + ' / ' : ''}{sessions.length}</span>
+          <span className="session-count" title={hasFilters ? filtered.length + ' matches / ' + sessions.length + ' sessions' : sessions.length + ' sessions'} aria-live="polite">{hasFilters ? filtered.length + ' / ' : ''}{sessions.length}</span>
         </div>
         <div className="library-actions">
           {selectedId && <button className="icon-btn" aria-label="Locate current session" title="Locate current session"
@@ -248,7 +254,7 @@ export const SessionLibrary = memo(forwardRef<LibraryActions, Props>(function Se
       </div>
       <div className="library-scopes">
         {(['all', 'recent', 'favorites'] as const).map(name => (
-          <button key={name} aria-pressed={scope === name}
+          <button key={name} aria-pressed={scope === name && (name !== 'all' || !hasFilters)} title={name === 'all' ? 'Clear all filters' : undefined}
             onClick={() => { if (name === 'all') reset(); else setScope(name); }}>
             {name === 'all' ? 'All' : name === 'recent' ? 'Recent' : 'Favorites'}
           </button>
@@ -302,7 +308,7 @@ export const SessionLibrary = memo(forwardRef<LibraryActions, Props>(function Se
       )}
       <div className="library-list" ref={listRef}>
         {groups.length === 0 && <div className="library-empty">
-          {refreshing ? 'Scanning…' : !sessions.length ? 'No sessions yet.' : scope === 'favorites' && !favorites.length
+          {refreshing ? 'Scanning…' : failed ? 'Scan failed. Rescan to retry.' : !sessions.length ? 'No sessions yet.' : scope === 'favorites' && !favorites.length
             ? 'Star a session to save it here.' : 'No sessions match.'}
           {hasFilters && <button onClick={() => reset()}>Clear filters</button>}
           {filter && <p>Open a session and press ⌘F to search its events.</p>}
@@ -328,7 +334,7 @@ export const SessionLibrary = memo(forwardRef<LibraryActions, Props>(function Se
                             return next;
                           });
                         }}><IconChevron size={12} />{count}</button>}
-                      <SessionItem s={s} active={s.id === selectedId} onSelect={onSelect}
+                      <SessionItem s={s} label={labelFor(s.id)} active={s.id === selectedId} onSelect={onSelect}
                         grouped={!!group} first={group === s.id} />
                       <button className={`star-btn${starred.has(s.id) ? ' starred' : ''}`}
                         aria-label={starred.has(s.id) ? 'Remove favorite' : 'Add favorite'}
@@ -346,7 +352,8 @@ export const SessionLibrary = memo(forwardRef<LibraryActions, Props>(function Se
   );
 }));
 
-const SessionItem = memo(function SessionItem({ s, active, onSelect, grouped, first }: {
+const SessionItem = memo(function SessionItem({ s, label, active, onSelect, grouped, first }: {
+  label: string;
   grouped: boolean;
   first: boolean;
   s: SessionSummary;
@@ -371,7 +378,7 @@ const SessionItem = memo(function SessionItem({ s, active, onSelect, grouped, fi
         <span className="session-project" title={s.filePath}>
           {first && s.preview ? s.preview : s.project + (s.gitBranch ? ' · ' + s.gitBranch : '')}
         </span>
-        <span className="session-id" title={s.id}>#{shortId(s.id)}</span>
+        <span className="session-id" title={s.id}>#{label}</span>
       </div>
       <div className="session-stats">
         <span className={`session-provider provider-${s.provider}`} title={PROVIDER_LABEL[s.provider] ?? s.provider}>

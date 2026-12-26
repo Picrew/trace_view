@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { TimelineSpan } from '../types.js';
 import { fmtDuration } from '../format.js';
-import { IconFit } from './Icons.js';
+import { IconChevron, IconFit } from './Icons.js';
 
 const TRACK_ORDER = ['model', 'bash', 'read', 'edit', 'write', 'grep', 'glob', 'mcp', 'task', 'web', 'other'];
 const TRACK_LABEL: Record<string, string> = {
@@ -66,12 +66,17 @@ export function Timeline({
   onSelect,
   matchEventIds,
   activeMatchId,
+  children, collapsed = false, onToggle,
 }: {
+  children?: React.ReactNode;
+  collapsed?: boolean;
+  onToggle?: () => void;
   spans: TimelineSpan[];
   onSelect: (eventId: string) => void;
   matchEventIds: ReadonlySet<string>;
   activeMatchId: string | null;
 }): JSX.Element {
+  const shown = spans.length > 0 && !collapsed;
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
   const [view, setView] = useState<{ start: number; span: number } | null>(null); // ms domain
@@ -110,11 +115,6 @@ export function Timeline({
     setSize({ w: el.clientWidth, h: totalH });
     return () => ro.disconnect();
   }, [totalH]);
-
-  // Reset view when the run changes.
-  useEffect(() => {
-    setView(null);
-  }, [spans]);
 
   const v = useMemo(() => view ?? { start: domain.min, span: domain.max - domain.min }, [view, domain]);
   const plotW = Math.max(1, size.w - LABEL_W);
@@ -240,7 +240,7 @@ export function Timeline({
       ctx.globalAlpha = 1;
     }
     ctx.restore();
-  }, [ordered, tracks, size, v, domain, xOf, bounds, totalH, pxPerMs, hover, matchEventIds, activeMatchId]);
+  }, [shown, ordered, tracks, size, v, domain, xOf, bounds, totalH, pxPerMs, hover, matchEventIds, activeMatchId]);
 
   const findSpanAt = useCallback(
     (clientX: number, clientY: number): TimelineSpan | null => {
@@ -306,19 +306,23 @@ export function Timeline({
     }
   };
 
-  const onWheel = (e: React.WheelEvent) => {
+  const onWheel = useCallback((e: WheelEvent) => {
     e.preventDefault();
     const rect = canvasRef.current?.getBoundingClientRect();
     if (!rect) return;
     const x = e.clientX - rect.left;
     const focusMs = v.start + (x - LABEL_W) / pxPerMs;
     const zoom = e.deltaY > 0 ? 1.25 : 0.8;
-    let span = Math.min(v.span * zoom, domain.max - domain.min);
-    span = Math.max(span, 50);
+    const span = Math.min(Math.max(v.span * zoom, 50), domain.max - domain.min);
     let start = focusMs - ((x - LABEL_W) / (size.w - LABEL_W)) * span;
     start = Math.min(Math.max(start, domain.min), domain.max - span);
     setView({ start, span });
-  };
+  }, [v, domain, pxPerMs, size.w]);
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    canvas?.addEventListener('wheel', onWheel, { passive: false });
+    return () => canvas?.removeEventListener('wheel', onWheel);
+  }, [shown, onWheel]);
 
   const fmtAbs = (ms: number) => new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
 
@@ -329,14 +333,18 @@ export function Timeline({
   return (
     <div className="timeline-wrap" ref={wrapRef}>
       <div className="timeline-toolbar">
-        <span className="timeline-label">Timeline</span>
-        <button className="icon-btn" title="Fit entire run (double-click canvas)" onClick={() => setView(null)}>
+        {spans.length > 0 && <button className="timeline-label" aria-expanded={shown}
+          onClick={() => { setHover(null); onToggle?.(); }}>
+          <IconChevron size={12} />Timeline
+        </button>}
+        {shown && <button className="icon-btn" title="Fit entire run (double-click canvas)" onClick={() => setView(null)}>
           <IconFit size={12} />
           Fit
-        </button>
-        <span className="timeline-hint">Scroll to zoom · Drag to pan · Click to jump</span>
+        </button>}
+        {shown && <span className="timeline-hint">Scroll to zoom · Drag to pan · Click to jump</span>}
+        {children}
       </div>
-      <div className="timeline-stage">
+      {shown && <div className="timeline-stage">
         <canvas
           ref={canvasRef}
           className="timeline-canvas"
@@ -358,7 +366,6 @@ export function Timeline({
             const span = findSpanAt(e.clientX, e.clientY);
             if (span) onSelect(span.eventId);
           }}
-          onWheel={onWheel}
           onDoubleClick={() => setView(null)}
         />
         <div className="timeline-cursor" ref={cursorRef} style={{ left: 0 }} />
@@ -375,7 +382,7 @@ export function Timeline({
             {hover.span.isError && <div className="tt-row err">Failed</div>}
           </div>
         )}
-      </div>
+      </div>}
     </div>
   );
 }

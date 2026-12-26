@@ -1,6 +1,6 @@
 import type { SessionSummary } from '../types.js';
 import { fmtBytes, fmtDateTime, PROVIDER_LABEL, relativeTime } from '../format.js';
-import { sessionsById, shortId } from '../library.js';
+import { sessionsById, sessionLabels } from '../library.js';
 import { IconChevron, IconPlus, IconStar, IconTraceMark } from './Icons.js';
 
 export function Home({ sessions, recent, favorites, onSelect, onLocal, onHarbor, refreshing, failed }: {
@@ -13,6 +13,7 @@ export function Home({ sessions, recent, favorites, onSelect, onLocal, onHarbor,
   refreshing: boolean;
   failed: boolean;
 }) {
+  const labelFor = sessionLabels(sessions);
   const [last, ...previous] = sessionsById(sessions, recent);
   const starred = sessionsById(sessions, favorites);
   const active = sessions.filter(s => s.live && Date.now() - s.mtimeMs < 300_000);
@@ -25,7 +26,7 @@ export function Home({ sessions, recent, favorites, onSelect, onLocal, onHarbor,
           <button key={s.id} onClick={() => onSelect(s.id)} title={s.preview ?? s.fileName}>
             <span className="home-name">{s.title}</span>
             <span className="home-date" title={fmtDateTime(new Date(s.mtimeMs).toISOString())}>{relativeTime(s.mtimeMs)}</span>
-            <span className="home-meta">{PROVIDER_LABEL[s.provider]} · {s.project} · #{shortId(s.id)}</span>
+            <span className="home-meta">{PROVIDER_LABEL[s.provider]} · {s.project} · #{labelFor(s.id)}</span>
           </button>
         ))}
       </div>
@@ -46,7 +47,7 @@ export function Home({ sessions, recent, favorites, onSelect, onLocal, onHarbor,
           <button className="resume" onClick={() => onSelect(last.id)}>
             <span className="resume-label">Continue reviewing <IconChevron size={13} /></span>
             <strong>{last.title}</strong>
-            <span className="home-meta">{PROVIDER_LABEL[last.provider]} · {last.project} · #{shortId(last.id)} · {fmtBytes(last.fileSizeBytes)}</span>
+            <span className="home-meta">{PROVIDER_LABEL[last.provider]} · {last.project} · #{labelFor(last.id)} · {fmtBytes(last.fileSizeBytes)}</span>
           </button>
         )}
         {sessions.length ? (

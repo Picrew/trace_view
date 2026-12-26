@@ -181,6 +181,39 @@ export async function parseTraceFile(
   };
 }
 
+/** Count each millisecond once, including when tools overlap a model request.
+ * Only paired tools can establish continuous work across a long silent gap.
+ * A user prompt starts a new interval, never ends the preceding wait.
+ */
+export function estimateActivity(events: TraceEvent[], spans: TimelineSpan[]): number | undefined {
+  const intervals: [number, number][] = [];
+  for (const span of spans) {
+    if (span.spanKind === 'tool' && span.endMs > span.startMs) intervals.push([span.startMs, span.endMs]);
+  }
+  let previous: number | undefined;
+  let request: number | undefined;
+  for (const e of events) {
+    if (e.kind === 'turn_boundary' || e.kind === 'user_message') {
+      request = e.requestIndex;
+      previous = e.timestampMs;
+      continue;
+    }
+    if (e.timestampMs === undefined || request === undefined || e.requestIndex !== request) continue;
+    if (previous !== undefined && e.timestampMs > previous && e.timestampMs - previous <= 300_000) {
+      intervals.push([previous, e.timestampMs]);
+    }
+    previous = e.timestampMs;
+  }
+  intervals.sort((a, b) => a[0] - b[0]);
+  let total = 0;
+  let through = -Infinity;
+  for (const [start, end] of intervals) {
+    total += Math.max(0, end - Math.max(start, through));
+    through = Math.max(through, end);
+  }
+  return total || undefined;
+}
+
 /** Recompute run metadata / stats / spans / file changes from the event list. */
 export function buildDerived(input: {
   provider: TraceProvider;
@@ -384,6 +417,7 @@ export function buildDerived(input: {
     startedAt: meta.startedAt,
     endedAt: meta.endedAt,
     durationMs: meta.harbor?.durationMs ?? durationMs,
+    activeMs: estimateActivity(events, spans),
     models: [...meta.models],
     usage: meta.usage,
     stats,

@@ -5,6 +5,7 @@ import { bookmark, filterEvents, isFailure, successfulRepeats, type Jump, type R
 import { TraceSource } from './components/TraceSource.js';
 import { useTraceSearch } from './useTraceSearch.js';
 import { RunHeader } from './components/RunHeader.js';
+import { RunNavigator } from './components/RunNavigator.js';
 import { Timeline } from './components/Timeline.js';
 import { FilterBar } from './components/FilterBar.js';
 import { Trajectory } from './components/Trajectory.js';
@@ -24,6 +25,7 @@ export function RunView({ snapshot, reading, reload, children }: {
   const [selected, setSelected] = useState(reading.selected);
   const [inspectorOpen, setInspectorOpen] = useState(reading.inspectorOpen);
   const [filesOpen, setFilesOpen] = useState(reading.filesOpen);
+  const [timelineCollapsed, setTimelineCollapsed] = useState(reading.timelineCollapsed ?? false);
   const [back, setBack] = useState(reading.back);
   const [jump, setJump] = useState<Jump>(() => ({ restore: bookmark(reading) }));
   const searchOrigin = useRef<ReturnType<typeof bookmark>>();
@@ -49,8 +51,8 @@ export function RunView({ snapshot, reading, reload, children }: {
   const activeMatch = matches[matchIndex];
   const matchEventIds = useMemo(() => new Set(matches.map(m => m.eventId)), [matches]);
   useLayoutEffect(() => {
-    Object.assign(reading, { filters, search, selected, inspectorOpen, filesOpen, back, matchId: activeMatch?.eventId });
-  }, [reading, filters, search, selected, inspectorOpen, filesOpen, back, activeMatch]);
+    Object.assign(reading, { filters, search, selected, inspectorOpen, filesOpen, timelineCollapsed, back, matchId: activeMatch?.eventId });
+  }, [reading, filters, search, selected, inspectorOpen, filesOpen, timelineCollapsed, back, activeMatch]);
 
   const mainRef = useRef<HTMLElement>(null);
   useEffect(() => {
@@ -119,6 +121,8 @@ export function RunView({ snapshot, reading, reload, children }: {
     if (!search.trim() && value.trim()) searchOrigin.current = bookmark(reading);
     if (!value.trim() && searchOrigin.current) {
       const origin = searchOrigin.current;
+      setFilters(origin.filters);
+      setBack(previous => previous === origin ? undefined : previous);
       setSelected(origin.selected);
       setJump({ restore: origin });
       searchOrigin.current = undefined;
@@ -139,9 +143,11 @@ export function RunView({ snapshot, reading, reload, children }: {
         {children}
         <RunHeader run={run} fileChanges={fileChanges} onNextError={nextError}
           onShowFiles={() => setFilesOpen(!filesOpen)} filesOpen={filesOpen} />
-        {spans.length > 0 && (
-          <Timeline spans={spans} onSelect={navigate} matchEventIds={matchEventIds} activeMatchId={activeMatch?.eventId ?? null} />
-        )}
+        <Timeline spans={spans} onSelect={navigate} matchEventIds={matchEventIds}
+          activeMatchId={activeMatch?.eventId ?? null} collapsed={timelineCollapsed}
+          onToggle={() => setTimelineCollapsed(value => !value)}>
+          <RunNavigator events={events} onJump={navigate} />
+        </Timeline>
         <FilterBar
           filters={filters}
           onToggle={toggleFilter}
@@ -149,6 +155,12 @@ export function RunView({ snapshot, reading, reload, children }: {
           restoreLabel={back?.filters.size ? 'Restore filters' : 'Back'}
           search={search}
           onSearch={changeQuery}
+          onSearchAll={() => {
+            const origin = searchOrigin.current ?? bookmark(reading);
+            searchOrigin.current = origin;
+            setBack(origin);
+            setFilters(new Set());
+          }}
           matches={matches}
           matchIndex={matchIndex}
           onStepMatch={delta => {

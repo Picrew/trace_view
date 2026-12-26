@@ -362,6 +362,8 @@ export interface TraceRun {
   gitBranch?: string;
   startedAt?: string;
   endedAt?: string;
+  /** Estimated union of observed request activity and paired tool intervals. */
+  activeMs?: number;
   durationMs?: number;
   models: string[];
   usage: TraceUsage;

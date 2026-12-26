@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { SessionSummary } from './types.js';
 import { api, mergeBatches, openStream, type RunSnapshot } from './api.js';
 import { Home } from './components/Home.js';
 import { forgetReading, readIds, readSetting, restoreReading, writeSetting } from './readingStore.js';
 import { SessionLibrary, type LibraryActions } from './components/SessionLibrary.js';
 import { RunView } from './RunView.js';
-import { openReading, type Reading } from './navigation.js';
+import { extendsTrajectory, openReading, type Reading } from './navigation.js';
 import { fmtBytes } from './format.js';
 import { IconClose, IconExternal, IconLock, IconPower } from './components/Icons.js';
 
@@ -36,6 +36,8 @@ export function App(): JSX.Element {
   const [snapshot, setSnapshot] = useState<RunSnapshot | null>(null);
   const [liveSource, setLiveSource] = useState<{ id: string; revision: string } | null>(null);
   const run = snapshot?.run;
+  const displayed = useRef(snapshot);
+  useLayoutEffect(() => { displayed.current = snapshot; }, [snapshot]);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const history = useRef(new Map<string, Reading>());
@@ -89,6 +91,7 @@ export function App(): JSX.Element {
 
   const loadRun = useCallback(async (runId: string) => {
     loadRunRef.current?.abort();
+    const previous = displayed.current?.run.id === runId ? displayed.current : null;
     const request = new AbortController();
     loadRunRef.current = request;
     setShowLibrary(false);
@@ -111,6 +114,9 @@ export function App(): JSX.Element {
       const initial = await api.snapshot(runId, request.signal);
       if (request.signal.aborted) return;
       const reading = openReading(history.current, runId, initial.run.live);
+      if (previous && previous.generation !== initial.generation && extendsTrajectory(previous.events, initial.events)) {
+        reading.generation = initial.generation;
+      }
       restoreReading(runId, initial.generation, reading);
       setReading(reading);
       setRecent(ids => [runId, ...ids.filter(id => id !== runId)].slice(0, 20));
@@ -236,6 +242,7 @@ export function App(): JSX.Element {
         onSelect={loadRun}
         onRefresh={refreshLibrary}
         refreshing={refreshing}
+        failed={loadError?.startsWith('Failed to load library')}
         onImported={openImport}
         onRemoved={removeHarbor}
       />

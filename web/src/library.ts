@@ -6,10 +6,23 @@ export function shortId(id: string) {
   return (parts.length === 3 ? parts[1] : parts.at(-1)!).slice(-6);
 }
 
+// Multiple exports can share a provider session ID. Disambiguate those
+// copies by the path-derived suffix already present in each library ID.
+export function sessionLabels(sessions: SessionSummary[]) {
+  const seen = new Set<string>();
+  const repeated = new Set<string>();
+  for (const { id } of sessions) {
+    const label = shortId(id);
+    if (seen.has(label)) repeated.add(label);
+    seen.add(label);
+  }
+  return (id: string) => repeated.has(shortId(id)) ? id.slice(-6) : shortId(id);
+}
+
 export function matchesSession(s: SessionSummary, term: string): boolean {
   const q = term.trim().toLowerCase();
   if (!q) return true;
-  return [s.title, s.provider, s.project, s.fileName, s.gitBranch, s.id, '#' + shortId(s.id),
+  return [s.title, s.provider, s.project, s.fileName, s.gitBranch, s.id, '#' + shortId(s.id), '#' + s.id.slice(-6),
     s.preview, s.harbor?.sessionId, s.harbor?.trajectoryId, s.harbor?.agent, ...s.models]
     .some(value => value?.toLowerCase().includes(q));
 }

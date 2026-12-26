@@ -10,7 +10,8 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  height: 28px;
+  min-height: 32px;
+  flex-wrap: wrap;
   padding: 0 10px 0 var(--stream-pad);
 }
 .timeline-label {
@@ -89,6 +90,66 @@
   font-family: var(--sans);
 }
 
-@container (max-width: 640px) {
+@container (max-width: 855px) {
   .timeline-hint { display: none; }
+}
+
+.run-jumps, .run-jumps > button, .timeline-label {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.run-jumps { margin-left: auto; flex-wrap: wrap; }
+.run-jumps > button, .timeline-label {
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  border-radius: var(--r-xs);
+  padding: 4px 6px;
+}
+.timeline-label { padding-left: 0; }
+.timeline-label[aria-expanded=true] .icon { transform: rotate(90deg); }
+.run-jumps > button.prompts-btn { color: var(--accent-text); }
+.run-jumps > button:disabled { color: var(--faint); opacity: .65; }
+.run-jumps > button:hover:enabled, .timeline-label:hover { background: var(--hover-strong); color: var(--text-strong); }
+.prompt-directory {
+  margin: auto;
+  width: min(640px, 88vw);
+  background: var(--surface);
+  color: var(--text);
+  border-radius: var(--r-md);
+  box-shadow: var(--popover-shadow);
+  border: 1px solid var(--border-strong);
+  padding: 14px;
+}
+.prompt-directory::backdrop { background: rgba(0, 0, 0, .46); }
+.prompt-directory header { display: flex; align-items: center; justify-content: space-between; }
+.prompt-directory input { display: block; width: 100%; margin: 10px 0; height: 30px; }
+.prompt-list { max-height: 55vh; overflow: auto; padding: 2px; }
+.prompt-list button {
+  width: 100%;
+  padding: 10px;
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 8px;
+  text-align: left;
+  border-radius: var(--r-sm);
+}
+.prompt-list button:hover { background: var(--hover-strong); }
+.prompt-list button span:first-child, .prompt-list time, .prompt-list p {
+  color: var(--muted);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+}
+.prompt-list button span:nth-child(2) {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+@container (max-width: 540px) {
+  .timeline-toolbar { gap: 3px; padding: 3px 8px; }
+  .run-jumps { gap: 0; }
+  .run-jumps > button { padding-inline: 4px; }
 }

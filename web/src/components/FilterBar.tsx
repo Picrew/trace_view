@@ -31,6 +31,7 @@ export function FilterBar({
   restoreLabel,
   search,
   onSearch,
+  onSearchAll,
   matches,
   matchIndex,
   onStepMatch,
@@ -47,6 +48,7 @@ export function FilterBar({
   onToggle: (id: string) => void;
   search: string;
   onSearch: (q: string) => void;
+  onSearchAll: () => void;
   matches: SearchMatch[];
   matchIndex: number;
   onStepMatch: (delta: number) => void;
@@ -62,6 +64,7 @@ export function FilterBar({
   const [more, setMore] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  const [popoverOpen, setPopoverOpen] = useState(false);
   const [page, setPage] = useState(0);
   const start = Math.min(page, Math.max(0, Math.floor((matches.length - 1) / 50))) * 50;
   useEffect(() => { setPage(Math.max(0, Math.floor(matchIndex / 50))); }, [matchIndex, search]);
@@ -85,11 +88,13 @@ export function FilterBar({
   // Keep the active match visible inside the popover list.
   useEffect(() => {
     const el = listRef.current?.querySelector('.search-result.active');
+    if (!el && listRef.current) listRef.current.scrollTop = 0;
     // jsdom (tests) does not implement scrollIntoView.
     if (el instanceof HTMLElement && typeof el.scrollIntoView === 'function') el.scrollIntoView({ block: 'nearest' });
-  }, [activeId, start]);
+  }, [activeId, start, popoverOpen]);
 
   const onInputKey = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.nativeEvent.isComposing) return;
     if (e.key === 'Escape') {
       if (search) onSearch('');
       else inputRef.current?.blur();
@@ -113,7 +118,6 @@ export function FilterBar({
   // dismisses it. Blur fires before click on the result row — delay long
   // enough for the pointer to land, cancel if focus comes back.
   const blurTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const [popoverOpen, setPopoverOpen] = useState(false);
   const openPopover = () => {
     if (blurTimer.current) clearTimeout(blurTimer.current);
     setPopoverOpen(true);
@@ -195,7 +199,7 @@ export function FilterBar({
             <span className="search-nav" aria-label={`Match ${matchIndex + 1} of ${matches.length}`}>
               {hiddenMatchCount > 0 && (
                 <button className="search-hidden-btn" title={`${hiddenMatchCount} more outside current filters`}
-                  onClick={() => onToggle('__all')}>All +{hiddenMatchCount}</button>
+                  onClick={onSearchAll}>All +{hiddenMatchCount}</button>
               )}
               <button className="search-nav-btn" title="Previous match (Shift+Enter)" aria-label="Previous match" disabled={!matches.length} onClick={() => stepAndCollapse(-1)}>
                 ‹
@@ -223,7 +227,7 @@ export function FilterBar({
                   </span>
                 )}
                 {hiddenMatchCount > 0 && (
-                  <button className="search-results-show" onClick={() => onToggle('__all')}>
+                  <button className="search-results-show" onClick={onSearchAll}>
                     · {hiddenMatchCount} outside filters (Search all)
                   </button>
                 )}

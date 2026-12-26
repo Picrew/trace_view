@@ -109,3 +109,16 @@ export function openReading(history: Map<string, Reading>, id: string, live = fa
   if (history.size > 20) history.delete(history.keys().next().value!);
   return reading;
 }
+
+/** Manual rescans replace the snapshot. Carry over UI positions only if the
+ * visible event sequence stayed intact. A request's metrics may have grown.
+ * The new snapshot still owns all details, including deferred payloads. */
+export function extendsTrajectory(previous: TraceEvent[], next: TraceEvent[]) {
+  if (!previous.length || next.length <= previous.length) return false;
+  const stable = (e: TraceEvent) => {
+    if (e.kind !== 'turn_boundary') return e;
+    const { durationMs, usage, ...request } = e;
+    return request;
+  };
+  return previous.every((e, i) => JSON.stringify(stable(e)) === JSON.stringify(stable(next[i])));
+}
