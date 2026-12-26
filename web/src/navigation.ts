@@ -92,14 +92,16 @@ export interface Reading extends Location {
   filesOpen: boolean;
   expanded: Set<string>;
   reasoningOpen: Set<string>;
+  timelineCollapsed?: boolean;
+  generation?: string;
 }
 
 export type Jump = { id: string } | { restore: Location };
 
 /** Keep only UI state for the most recent sessions in this window. */
-export function openReading(history: Map<string, Reading>, id: string): Reading {
+export function openReading(history: Map<string, Reading>, id: string, live = false): Reading {
   const reading = history.get(id) ?? {
-    filters: new Set<string>(), selected: null, follow: !id.startsWith('harbor:'), search: '',
+    filters: new Set<string>(), selected: null, follow: live, search: '',
     inspectorOpen: false, filesOpen: false, expanded: new Set<string>(), reasoningOpen: new Set<string>(),
   };
   history.delete(id);

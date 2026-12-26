@@ -1,13 +1,31 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { SessionSummary } from './types.js';
 import { api, mergeBatches, openStream, type RunSnapshot } from './api.js';
-import { SessionLibrary } from './components/SessionLibrary.js';
+import { Home } from './components/Home.js';
+import { forgetReading, readIds, readSetting, restoreReading, writeSetting } from './readingStore.js';
+import { SessionLibrary, type LibraryActions } from './components/SessionLibrary.js';
 import { RunView } from './RunView.js';
 import { openReading, type Reading } from './navigation.js';
 import { fmtBytes } from './format.js';
-import { IconClose, IconExternal, IconLock, IconPower, IconTraceMark } from './components/Icons.js';
+import { IconClose, IconExternal, IconLock, IconPower } from './components/Icons.js';
 
 export function App(): JSX.Element {
+  const library = useRef<LibraryActions>(null);
+  const [recent, setRecent] = useState(() => readIds('recent'));
+  const [favorites, setFavorites] = useState(() => readIds('favorites'));
+  const [width, setWidth] = useState(() => Number(readSetting('width', 326)) || 326);
+  const resize = useCallback((value: number) => setWidth(Math.max(288, Math.min(520, value))), []);
+  useEffect(() => { writeSetting('width', width); }, [width]);
+  useEffect(() => { writeSetting('favorites', favorites); }, [favorites]);
+  const previousRecent = useRef(recent);
+  useEffect(() => {
+    for (const id of previousRecent.current) if (!recent.includes(id)) forgetReading(id);
+    previousRecent.current = recent;
+    writeSetting('recent', recent);
+  }, [recent]);
+  const toggleFavorite = useCallback((id: string) => {
+    setFavorites(ids => ids.includes(id) ? ids.filter(item => item !== id) : [id, ...ids]);
+  }, []);
   const [showLibrary, setShowLibrary] = useState(false);
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [refreshing, setRefreshing] = useState(false);
@@ -26,19 +44,46 @@ export function App(): JSX.Element {
   const hashRunRef = useRef<string | null>(null);
 
   // --- library ---
+  const lastLibraryRequest = useRef(0);
   const loadLibrary = useCallback(async (refresh = false) => {
+    const request = ++lastLibraryRequest.current;
     setRefreshing(true);
     try {
       const lib = await api.library(refresh);
+      if (request !== lastLibraryRequest.current) return;
       setSessions(lib.sessions);
+      setLoadError(error => error?.startsWith('Failed to load library') ? null : error);
+      return true;
     } catch (e) {
-      setLoadError(`Failed to load library: ${(e as Error).message}`);
+      if (request === lastLibraryRequest.current) setLoadError(`Failed to load library: ${(e as Error).message}`);
     } finally {
-      setRefreshing(false);
+      if (request === lastLibraryRequest.current) setRefreshing(false);
     }
   }, []);
 
   useEffect(() => {
+    void loadLibrary();
+  }, [loadLibrary]);
+
+  useEffect(() => {
+    if (selectedId) return;
+    const timer = setInterval(() => {
+      if (document.visibilityState === 'visible') void loadLibrary();
+    }, 60_000);
+    return () => clearInterval(timer);
+  }, [selectedId, loadLibrary]);
+
+  const goHome = useCallback(() => {
+    loadRunRef.current?.abort();
+    hashRunRef.current = null;
+    setLiveSource(null);
+    setSelectedId(null);
+    setSnapshot(null);
+    setReading(null);
+    setLoading(false);
+    setShowLibrary(false);
+    setLoadError(null);
+    if (window.location.hash) window.history.pushState(null, '', window.location.pathname + window.location.search);
     void loadLibrary();
   }, [loadLibrary]);
 
@@ -53,7 +98,7 @@ export function App(): JSX.Element {
     const nextHash = `#run=${encodeURIComponent(runId)}`;
     if (typeof window !== 'undefined' && window.location.hash !== nextHash) {
       try {
-        window.history.replaceState(null, '', nextHash);
+        window.history.pushState(null, '', nextHash);
       } catch {
         /* ignore restricted history environments */
       }
@@ -65,7 +110,10 @@ export function App(): JSX.Element {
     try {
       const initial = await api.snapshot(runId, request.signal);
       if (request.signal.aborted) return;
-      setReading(openReading(history.current, runId));
+      const reading = openReading(history.current, runId, initial.run.live);
+      restoreReading(runId, initial.generation, reading);
+      setReading(reading);
+      setRecent(ids => [runId, ...ids.filter(id => id !== runId)].slice(0, 20));
       setSnapshot(initial);
       if (initial.run.live) setLiveSource({ id: runId, revision: initial.revision });
     } catch (e) {
@@ -78,15 +126,18 @@ export function App(): JSX.Element {
 
   const refreshLibrary = useCallback(async () => {
     const id = hashRunRef.current;
-    await loadLibrary(true);
-    if (id && id === hashRunRef.current) void loadRun(id);
+    const refreshed = await loadLibrary(true);
+    if (refreshed && id && id === hashRunRef.current) void loadRun(id);
   }, [loadLibrary, loadRun]);
 
   // Deep-link support: #run=<id> opens that run directly (bookmarks, tests).
   useEffect(() => {
     const applyHash = () => {
       const m = /#run=([^&]+)/.exec(window.location.hash);
-      if (!m) return;
+      if (!m) {
+        if (hashRunRef.current) goHome();
+        return;
+      }
       const id = decodeURIComponent(m[1]);
       if (hashRunRef.current !== id) {
         hashRunRef.current = id;
@@ -100,7 +151,7 @@ export function App(): JSX.Element {
       loadRunRef.current?.abort();
       hashRunRef.current = null;
     };
-  }, [loadRun]);
+  }, [loadRun, goHome]);
 
   // Only a new session starts a subscription. A reset replaces the whole
   // snapshot synchronously, without losing filters or racing another fetch.
@@ -109,10 +160,28 @@ export function App(): JSX.Element {
     return openStream(
       liveSource.id,
       liveSource.revision,
-      (batches) => setSnapshot((prev) => prev && mergeBatches(prev, batches)),
-      setSnapshot,
+      (batches) => setSnapshot(prev => prev?.run.id === liveSource.id ? mergeBatches(prev, batches) : prev),
+      next => {
+        if (hashRunRef.current !== liveSource.id) return;
+        const current = history.current.get(liveSource.id);
+        if (current) restoreReading(liveSource.id, next.generation, current);
+        setSnapshot(next);
+      },
     );
   }, [liveSource]);
+
+  useEffect(() => {
+    if (!run || run.harbor) return;
+    setSessions(prev => {
+      const i = prev.findIndex(s => s.id === run.id);
+      if (i < 0) return prev;
+      const row = prev[i];
+      if (row.mtimeMs === run.mtimeMs && row.live === run.live && row.fileSizeBytes === run.fileSizeBytes) return prev;
+      const next = prev.slice();
+      next[i] = { ...row, live: run.live, endedAt: run.endedAt, fileSizeBytes: run.fileSizeBytes, mtimeMs: run.mtimeMs };
+      return next.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    });
+  }, [run]);
 
   const banner = loadError && (
     <div className="error-banner">
@@ -131,11 +200,17 @@ export function App(): JSX.Element {
   const removeHarbor = useCallback((ids: string[]) => {
     const removed = new Set(ids);
     setSessions(prev => prev.filter(session => !removed.has(session.id)));
-    for (const id of ids) history.current.delete(id);
+    setRecent(prev => prev.filter(id => !removed.has(id)));
+    setFavorites(prev => prev.filter(id => !removed.has(id)));
+    for (const id of ids) {
+      history.current.delete(id);
+      forgetReading(id);
+    }
     if (selectedId && removed.has(selectedId)) {
       loadRunRef.current?.abort();
       hashRunRef.current = null;
       window.history.replaceState(null, '', window.location.pathname + window.location.search);
+      setLiveSource(null);
       setSelectedId(null);
       setSnapshot(null);
       setReading(null);
@@ -144,34 +219,18 @@ export function App(): JSX.Element {
     }
   }, [selectedId]);
 
-  const emptyState = (
-    <div className="empty-state">
-      <div className="empty-logo">
-        <IconTraceMark />
-      </div>
-      <h2>Agent Run Inspector</h2>
-      <p>
-        Select a session, use <strong>+</strong> for local traces, or choose <strong>Harbor</strong> to import offline rollouts.
-        <br />
-        Claude Code sessions come from <span className="mono">~/.claude/projects</span>, Codex from{' '}
-        <span className="mono">~/.codex/sessions</span>,
-        <br />
-        OpenCode from <span className="mono">~/.local/share/opencode/storage</span>, pi from{' '}
-        <span className="mono">~/.pi/agent/sessions</span>.
-      </p>
-      {sessions.length === 0 && !refreshing && (
-        <p className="empty-hint">
-          No sessions discovered yet. Make sure the directories exist, or import a <span className="mono">.jsonl</span> trace
-          manually with the <span className="mono">+</span> button.
-        </p>
-      )}
-    </div>
-  );
-
   return (
-    <div className={showLibrary ? 'app show-library' : 'app'}>
+    <div className={showLibrary ? 'app show-library' : 'app'}
+      style={{ '--library-width': width + 'px' } as React.CSSProperties}>
       {showLibrary && <button className="library-shade" aria-label="Dismiss library" onClick={() => setShowLibrary(false)} />}
       <SessionLibrary
+        ref={library}
+        recent={recent}
+        favorites={favorites}
+        onFavorite={toggleFavorite}
+        onHome={goHome}
+        width={width}
+        onResize={resize}
         sessions={sessions}
         selectedId={selectedId}
         onSelect={loadRun}
@@ -181,7 +240,7 @@ export function App(): JSX.Element {
         onRemoved={removeHarbor}
       />
       {snapshot && reading ? (
-        <RunView key={snapshot.run.id} snapshot={snapshot} reading={reading} reload={refreshLibrary}>{banner}</RunView>
+        <RunView key={snapshot.run.id + snapshot.generation} snapshot={snapshot} reading={reading} reload={refreshLibrary}>{banner}</RunView>
       ) : (
         <main className="main">
           {banner}
@@ -191,7 +250,11 @@ export function App(): JSX.Element {
               <div>Parsing trace{selectedId ? ` ${selectedId.split(':')[1] ?? ''}` : ''}…</div>
               <div className="loading-hint">Large files (100MB+) can take a few seconds.</div>
             </div>
-          ) : emptyState}
+          ) : (
+            <Home sessions={sessions} recent={recent} favorites={favorites}
+              refreshing={refreshing} failed={!!loadError} onSelect={id => { library.current?.reveal(id); void loadRun(id); }}
+              onLocal={() => library.current?.openLocal()} onHarbor={() => library.current?.openHarbor()} />
+          )}
         </main>
       )}
       <footer className="statusbar">

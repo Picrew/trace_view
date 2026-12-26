@@ -14,7 +14,7 @@
 export type TraceProvider = 'claude-code' | 'codex' | 'opencode' | 'pi' | 'agy' | 'harbor' | 'generic';
 
 /** Bump when parser output semantics change in a way consumers must know about. */
-export const PARSER_VERSION = 5;
+export const PARSER_VERSION = 6;
 
 export type ToolCategory =
   | 'bash'
@@ -388,6 +388,8 @@ export interface TraceRun {
 
 /** Lightweight listing record used by the Session Library. */
 export interface SessionSummary {
+  /** First user prompt when different from the library title. */
+  preview?: string;
   harbor?: HarborInfo;
   id: string;
   provider: TraceProvider;

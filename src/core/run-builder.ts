@@ -447,6 +447,7 @@ export async function summarizeTraceFile(
   // fallback only applies until a real title line shows up.
   let title: string | undefined;
   let titleIsDefinitive = false; // user-set custom-title: later titles never override
+  let preview: string | undefined;
   let sawTitleLine = false; // custom-title / ai-title seen (vs. user-message fallback)
   let cwd: string | undefined;
   let gitBranch: string | undefined;
@@ -487,6 +488,14 @@ export async function summarizeTraceFile(
       if (typeof o.cwd === 'string') cwd = o.cwd;
     }
     const t = headTitleOf(o);
+    if (!preview && t && !t.isTitleLine) preview = t.text;
+    if (!preview && o.payload?.role === 'user' && Array.isArray(o.payload.content)) {
+      // Codex attachment preambles can be much longer than the actual task.
+      for (const part of o.payload.content) {
+        const request = typeof part?.text === 'string' ? part.text.split('## My request:')[1] : undefined;
+        if (request?.trim()) { preview = oneLine(request, 120); break; }
+      }
+    }
     if (t) {
       if (t.definitive) {
         title = t.text;
@@ -546,6 +555,7 @@ export async function summarizeTraceFile(
     id: runIdFor(adapter.id, filePath, sessionId),
     provider: adapter.id,
     title: title ?? path.basename(filePath),
+    preview: preview !== title ? preview : undefined,
     project: cwd
       ? (cwd.split('/').filter(Boolean).pop() ?? cwd)
       : projectFromPath(filePath),
@@ -597,6 +607,7 @@ async function summarizeOpencodeSession(filePath: string, st: SourceStamp | null
     id: runIdFor('opencode', filePath, meta.sessionId),
     provider: 'opencode',
     title: meta.title ?? title ?? path.basename(filePath),
+    preview: meta.title && title !== meta.title ? title : undefined,
     project: meta.project ?? projectFromPath(filePath),
     startedAt: meta.startedAt,
     endedAt: meta.endedAt,
@@ -645,6 +656,7 @@ async function summarizeAgyConversation(filePath: string, st: SourceStamp | null
     id: runIdFor('agy', filePath, meta.sessionId),
     provider: 'agy',
     title: meta.title ?? title ?? path.basename(filePath),
+    preview: meta.title && title !== meta.title ? title : undefined,
     project: meta.project ?? projectFromPath(filePath),
     startedAt: meta.startedAt,
     endedAt: meta.endedAt,

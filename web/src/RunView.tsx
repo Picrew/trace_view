@@ -1,4 +1,5 @@
-import { useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { saveReading } from './readingStore.js';
 import type { RunSnapshot } from './api.js';
 import { bookmark, filterEvents, isFailure, successfulRepeats, type Jump, type Reading } from './navigation.js';
 import { TraceSource } from './components/TraceSource.js';
@@ -50,6 +51,28 @@ export function RunView({ snapshot, reading, reload, children }: {
   useLayoutEffect(() => {
     Object.assign(reading, { filters, search, selected, inspectorOpen, filesOpen, back, matchId: activeMatch?.eventId });
   }, [reading, filters, search, selected, inspectorOpen, filesOpen, back, activeMatch]);
+
+  const mainRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout>;
+    const persist = () => saveReading(run.id, snapshot.generation, reading);
+    const schedule = () => {
+      clearTimeout(timer);
+      timer = setTimeout(persist, 350);
+    };
+    const el = mainRef.current;
+    el?.addEventListener('scroll', schedule, true);
+    window.addEventListener('pagehide', persist);
+    document.addEventListener('visibilitychange', persist);
+    schedule();
+    return () => {
+      clearTimeout(timer);
+      el?.removeEventListener('scroll', schedule, true);
+      window.removeEventListener('pagehide', persist);
+      document.removeEventListener('visibilitychange', persist);
+      persist();
+    };
+  }, [reading, run.id, snapshot.generation]);
 
   const errorActions = useCallback((id: string) => {
     const success = repeats?.get(id);
@@ -112,7 +135,7 @@ export function RunView({ snapshot, reading, reload, children }: {
 
   return (
     <TraceSource.Provider value={source}>
-      <main className="main">
+      <main ref={mainRef} className="main">
         {children}
         <RunHeader run={run} fileChanges={fileChanges} onNextError={nextError}
           onShowFiles={() => setFilesOpen(!filesOpen)} filesOpen={filesOpen} />

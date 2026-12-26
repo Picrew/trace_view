@@ -12,7 +12,7 @@ declare global {
 export function LocalImport({ busy, onBusy, onComplete, onCancel }: {
   busy: boolean;
   onBusy: (busy: boolean) => void;
-  onComplete: (id?: string) => void;
+  onComplete: (id: string | undefined, ids: string[]) => void;
   onCancel: () => void;
 }): JSX.Element {
   const picker = window.webkit?.messageHandlers?.chooseTrace;
@@ -27,7 +27,7 @@ export function LocalImport({ busy, onBusy, onComplete, onCancel }: {
       if (!target) return;
       setPath(target);
       const { sessions } = await api.importPath(target);
-      onComplete(sessions.length === 1 ? sessions[0].id : undefined);
+      onComplete(sessions.length === 1 ? sessions[0].id : undefined, sessions.map(s => s.id));
     } catch (e) {
       const message = (e as Error).message;
       setError(message.startsWith('ENOENT') ? 'File or folder not found. Check the path and try again.' : message);
